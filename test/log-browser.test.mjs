@@ -5,7 +5,7 @@
  *   node test/log-browser.test.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdir, writeFile, rm, utimes } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { installLogBrowserRoute, LOG_BROWSER_PATH } from '../src/log-browser.js'
@@ -13,7 +13,6 @@ import { installLogBrowserRoute, LOG_BROWSER_PATH } from '../src/log-browser.js'
 assert.equal(LOG_BROWSER_PATH, '/api/dsh-web-search-insights/logs')
 
 const trustedHeaders = {
-  'x-dsh-web-search-insights': '1',
   host: '127.0.0.1:3080',
   origin: 'http://127.0.0.1:3080',
   'sec-fetch-site': 'same-origin',
@@ -25,11 +24,21 @@ function jsonl(records) {
 }
 
 let route
+let rejection
+let enabled = true
+let authenticatedRequest
+const connection = {
+  requestRejection(request) {
+    authenticatedRequest = request
+    return rejection
+  },
+}
 const fakeCtx = {
   inject(services, factory) {
-    assert.deepEqual(services, ['webServer'])
+    assert.deepEqual(services, ['webServer', 'connection'])
     factory({
       effect: (fn) => fn(),
+      connection,
       webServer: {
         register(definition) {
           route = definition
@@ -44,7 +53,7 @@ const tmpDir = join(tmpdir(), `dsh-log-browser-${process.pid}`)
 const logFile = join(tmpDir, 'audit.jsonl')
 
 /** One trusted GET against the route. Returns the parsed payload. */
-async function get({ q, offset, limit, headers, remoteAddress, method = 'GET' } = {}) {
+async function get({ q, offset, limit, headers, remoteAddress, method = 'GET', url } = {}) {
   const params = new URLSearchParams()
   if (q !== undefined) params.set('q', q)
   if (offset !== undefined) params.set('offset', String(offset))
@@ -52,7 +61,7 @@ async function get({ q, offset, limit, headers, remoteAddress, method = 'GET' } 
   const query = params.toString()
   const request = {
     method,
-    url: `${LOG_BROWSER_PATH}${query ? `?${query}` : ''}`,
+    url: url ?? `${LOG_BROWSER_PATH}${query ? `?${query}` : ''}`,
     headers: { ...trustedHeaders, ...(headers ?? {}) },
     socket: { remoteAddress: remoteAddress ?? '127.0.0.1' },
   }
@@ -113,7 +122,7 @@ const records = [
 await mkdir(tmpDir, { recursive: true })
 await writeFile(logFile, jsonl(records))
 
-installLogBrowserRoute(fakeCtx, () => logFile)
+installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
 assert.equal(route.path, LOG_BROWSER_PATH)
 
 // Default page returns all records, newest first.
@@ -205,25 +214,77 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   assert.equal(payload.value.hasMore, false)
 }
 
+// Rotated logs participate in the same newest-first pagination stream.
+{
+  const rotated = join(tmpDir, 'audit.jsonl.2025-12-31T23-59-59-999Z')
+  const old = {
+    v: 1,
+    ts: '2025-12-31T23:59:59.000Z',
+    tool: 'web_search',
+    callId: 'old',
+    queries: ['archived react'],
+    ok: true,
+  }
+  await writeFile(rotated, jsonl([old]))
+  const oldTime = new Date('2025-12-31T23:59:59.000Z')
+  await utimes(rotated, oldTime, oldTime)
+  const { payload } = await get()
+  assert.equal(payload.value.total, 4)
+  assert.deepEqual(
+    payload.value.records.map((record) => record.callId),
+    ['c3', 'c2', 'c1', 'old'],
+  )
+  const page = await get({ offset: 1, limit: 2 })
+  assert.deepEqual(page.payload.value.records.map((record) => record.callId), ['c2', 'c1'])
+  assert.equal(page.payload.value.hasMore, true)
+  const filtered = await get({ q: 'archived' })
+  assert.equal(filtered.payload.value.total, 1)
+  assert.equal(filtered.payload.value.records[0].callId, 'old')
+  await rm(rotated)
+}
+
+// Malformed percent encoding follows URLSearchParams replacement behaviour
+// instead of throwing out of the route handler.
+{
+  const { status, payload } = await get({ url: `${LOG_BROWSER_PATH}?q=%` })
+  assert.equal(status, 200)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.value.total, 0)
+}
+
 // Limit is capped at the hard maximum.
 {
   const { payload } = await get({ limit: 9999 })
   assert.equal(payload.value.limit, 500)
 }
 
-// Untrusted requests are rejected (missing plugin header).
+// The host connection service rejects unauthenticated requests.
 {
-  const { status, payload } = await get({ headers: { 'x-dsh-web-search-insights': '0' } })
+  rejection = 401
+  const { status, payload } = await get()
+  assert.equal(status, 401)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.error.code, 'UNAUTHORIZED')
+  rejection = undefined
+}
+
+// The host connection service rejects forbidden requests.
+{
+  rejection = 403
+  const { status, payload } = await get()
   assert.equal(status, 403)
   assert.equal(payload.ok, false)
   assert.equal(payload.error.code, 'FORBIDDEN')
+  rejection = undefined
 }
 
-// Untrusted requests are rejected (non-loopback socket).
+// The master switch hides every host route without unregistering it.
 {
-  const { status, payload } = await get({ remoteAddress: '192.168.1.10' })
-  assert.equal(status, 403)
-  assert.equal(payload.error.code, 'FORBIDDEN')
+  enabled = false
+  const { status, payload } = await get()
+  assert.equal(status, 404)
+  assert.equal(payload.error.code, 'NOT_FOUND')
+  enabled = true
 }
 
 // Non-GET methods are not allowed.
@@ -259,9 +320,22 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   assert.equal(payload.value.records[0].callId, 'good')
 }
 
+// Syntactically valid JSON that is not an audit object is ignored.
+{
+  const primitiveFile = join(tmpDir, 'primitives.jsonl')
+  const good = { v: 1, ts: '2026-01-01T00:00:06.000Z', tool: 'web_fetch', callId: 'object', url: 'https://doc.test' }
+  await writeFile(primitiveFile, `null\n[]\n"text"\n42\n${JSON.stringify(good)}\n`)
+  installLogBrowserRoute(fakeCtx, () => primitiveFile)
+  const { status, payload } = await get()
+  assert.equal(status, 200)
+  assert.equal(payload.value.total, 1)
+  assert.equal(payload.value.records.length, 1)
+  assert.equal(payload.value.records[0].callId, 'object')
+}
+
 // A response that already ended is not written to.
 {
-  installLogBrowserRoute(fakeCtx, () => logFile)
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
   const request = {
     method: 'GET',
     url: LOG_BROWSER_PATH,

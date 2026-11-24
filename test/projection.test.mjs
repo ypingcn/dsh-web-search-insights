@@ -305,4 +305,30 @@ assert.equal(failedFetchWire.session.fetchFailed, 1)
 assert.equal(failedFetchWire.session.fetched, 0)
 assert.equal(failedFetchWire.latestTurn, 15)
 
+// 16. Fetch-only turns take the same retention path as search turns; lifetime
+//     fetch totals survive even after their individual rows are pruned.
+const manyFetchOnlyEvents = []
+let fetchOnlySeq = 0
+for (let turn = 1; turn <= 205; turn += 1) {
+  manyFetchOnlyEvents.push(
+    fetchCall(fetchOnlySeq, turn, `fo-${turn}`, `https://doc.test/${turn}`),
+    fetchResult(fetchOnlySeq + 1, turn, `fo-${turn}`, `https://doc.test/${turn}`),
+  )
+  fetchOnlySeq += 2
+  if (turn % 2 === 0) {
+    manyFetchOnlyEvents.push(answer(fetchOnlySeq, turn, `Read https://doc.test/${turn}.`))
+    fetchOnlySeq += 1
+  }
+  manyFetchOnlyEvents.push(end(fetchOnlySeq, turn))
+  fetchOnlySeq += 1
+}
+const manyFetchOnlyWire = definition.wire.view(fold(manyFetchOnlyEvents))
+assert.equal(Object.keys(manyFetchOnlyWire.turns).length, 200)
+assert.equal(manyFetchOnlyWire.turns['1'], undefined)
+assert.equal(manyFetchOnlyWire.turns['5'], undefined)
+assert.equal(manyFetchOnlyWire.turns['6'].fetchCount, 1)
+assert.equal(manyFetchOnlyWire.turns['205'].fetchCount, 1)
+assert.equal(manyFetchOnlyWire.latestTurn, 205)
+assert.equal(manyFetchOnlyWire.session.fetched, 205, 'pruning rows does not reset lifetime totals')
+
 console.log('projection tests passed')

@@ -71,7 +71,7 @@ export function apply(ctx, config) {
   // fiber is disposed/recreated when the settings page toggles `enabled`.
   const syncProjection = () => {
     if (options.enabled && projection === undefined && typeof ctx.inject === 'function') {
-      projection = ctx.inject(['sessionProjections'], (scope) => {
+      projection = ctx.inject(['sessionProjections'], (/** @type {any} */ scope) => {
         scope.sessionProjections.register(webSearchInsightsDefinition)
       })
       return
@@ -83,14 +83,14 @@ export function apply(ctx, config) {
     }
   }
   syncProjection()
-  installQuickSearchRoute(ctx)
-  installLogBrowserRoute(ctx, () => options.file)
-  installStatsRoute(ctx, () => options.file)
+  installQuickSearchRoute(ctx, {}, () => options.enabled)
+  installLogBrowserRoute(ctx, () => options.file, () => options.enabled)
+  installStatsRoute(ctx, () => options.file, () => options.enabled)
 
   // The configuration page lives in the plugin manager. Suppress any future
   // auto-generated settings page for this entry so it never appears twice.
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['settings'], (settingsScope) => {
+    ctx.inject(['settings'], (/** @type {any} */ settingsScope) => {
       settingsScope.effect(() => settingsScope.settings.configure({ auto: false }, ctx.fiber))
     })
   }
@@ -102,7 +102,9 @@ export function apply(ctx, config) {
   })
 
   /** Point appends at the current `file`, draining the previous writer. */
+  /** @type {JsonlWriter[]} */
   const retired = []
+  /** @param {string} file @returns {JsonlWriter} */
   const writerFor = (file) => {
     if (writer.file === file) {
       writer.configure(options)
@@ -114,7 +116,7 @@ export function apply(ctx, config) {
     return writer
   }
 
-  ctx.on('tools/result', (exec, result) => {
+  ctx.on('tools/result', (/** @type {any} */ exec, /** @type {any} */ result) => {
     if (!options.enabled) return
     try {
       if (exec === null || typeof exec !== 'object') return

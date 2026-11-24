@@ -2,16 +2,16 @@
  * Host half of the log browser: one same-origin HTTP route that serves the
  * JSONL audit log with keyword filtering and pagination.
  *
- * The route mirrors the quick-search safety checks (loopback socket,
- * same-origin, plugin header) because the log may contain search keywords.
- * Reading is streaming so a multi-megabyte log never blocks the event loop.
+ * The route uses the host connection service for authentication because the
+ * log may contain search keywords. Two streaming passes count matches and then
+ * retain only the requested page, including records from rotated log files.
  *
  * @module dsh-web-search-insights/log-browser
  */
 import { createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { stat } from 'node:fs/promises'
-import { isTrustedQuickSearchRequest } from './quick-search.js'
+import { getErrorCode, getRouteRejection } from './quick-search.js'
+import { listLogFiles } from './stats.js'
 
 /** Exact route path used by the browser half. */
 export const LOG_BROWSER_PATH = '/api/dsh-web-search-insights/logs'
@@ -21,23 +21,24 @@ const DEFAULT_LIMIT = 50
 /** Hard cap on records returned in one response. */
 const MAX_LIMIT = 500
 
-/** Read one query parameter as a trimmed string. */
+/**
+ * Read one query parameter, tolerating malformed percent encoding.
+ * @param {import('node:http').IncomingMessage} request
+ * @param {string} name
+ * @returns {string}
+ */
 function paramOf(request, name) {
-  const url = request?.url ?? ''
-  const index = url.indexOf('?')
-  if (index < 0) return ''
-  const query = url.slice(index + 1)
-  for (const pair of query.split('&')) {
-    const equal = pair.indexOf('=')
-    const key = equal < 0 ? pair : pair.slice(0, equal)
-    if (decodeURIComponent(key) === name) {
-      return equal < 0 ? '' : decodeURIComponent(pair.slice(equal + 1).replace(/\+/gu, ' '))
-    }
+  try {
+    const url = typeof request?.url === 'string' ? request.url : ''
+    const index = url.indexOf('?')
+    if (index < 0) return ''
+    return new URLSearchParams(url.slice(index + 1)).get(name) ?? ''
+  } catch {
+    return ''
   }
-  return ''
 }
 
-/** Read a non-negative integer within bounds. */
+/** @param {string} value @param {number} fallback @param {number} max @returns {number} */
 function readCount(value, fallback, max) {
   if (value === '') return fallback
   const parsed = Number.parseInt(value, 10)
@@ -46,44 +47,67 @@ function readCount(value, fallback, max) {
 }
 
 /**
- * Collect the JSONL records that match a keyword, then slice the requested
- * page. Newest records are returned first, matching the user's expectation
- * that the top of the list is the most recent activity.
+ * Stream one JSONL file; returning false from `visit` stops the read early.
+ * @param {string} file
+ * @param {(record: Record<string, any>) => boolean | void} visit
+ */
+async function scanLogFile(file, visit) {
+  const stream = createReadStream(file, { encoding: 'utf8' })
+  try {
+    const reader = createInterface({ input: stream, crlfDelay: Infinity })
+    for await (const line of reader) {
+      const trimmed = line.trim()
+      if (trimmed === '') continue
+      let record
+      try {
+        record = JSON.parse(trimmed)
+      } catch {
+        continue
+      }
+      if (record === null || typeof record !== 'object' || Array.isArray(record)) continue
+      if (visit(record) === false) break
+    }
+  } finally {
+    stream.destroy()
+  }
+}
+
+/**
+ * Count matching records, then retain only the requested newest-first page.
+ * The log is append-only, so ordinal ranges avoid buffering the full history.
  *
- * @param {string} file - absolute JSONL path.
+ * @param {string} file - absolute active JSONL path.
  * @param {string} needle - lower-cased keyword (empty = no filter).
  * @param {number} offset - records to skip from the newest end.
  * @param {number} limit - records to return.
  * @returns {Promise<{ records: any[], total: number }>}
  */
 async function readLogPage(file, needle, offset, limit) {
-  /** @type {any[]} */
-  const matching = []
-  try {
-    await stat(file)
-  } catch (error) {
-    if (error?.code === 'ENOENT') return { records: [], total: 0 }
-    throw error
+  const files = await listLogFiles(file)
+  const matches = (/** @type {Record<string, any>} */ record) =>
+    needle === '' || recordMatches(record, needle)
+  let total = 0
+  for (const current of files) {
+    await scanLogFile(current, (record) => {
+      if (matches(record)) total += 1
+    })
   }
-  const stream = createReadStream(file, { encoding: 'utf8' })
-  const reader = createInterface({ input: stream, crlfDelay: Infinity })
-  for await (const line of reader) {
-    const trimmed = line.trim()
-    if (trimmed === '') continue
-    let record
-    try {
-      record = JSON.parse(trimmed)
-    } catch {
-      // A malformed line never aborts the whole read.
-      continue
-    }
-    if (needle === '' || recordMatches(record, needle)) matching.push(record)
+
+  const end = Math.max(0, total - offset)
+  const start = Math.max(0, end - limit)
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  let index = 0
+  for (const current of files) {
+    if (index >= end) break
+    await scanLogFile(current, (record) => {
+      if (!matches(record)) return
+      if (index >= start) records.push(record)
+      index += 1
+      return index < end
+    })
   }
-  // Newest first: the log appends in time order, so reverse to surface the
-  // latest calls at the top of the browser.
-  matching.reverse()
-  const total = matching.length
-  const records = matching.slice(offset, offset + limit)
+  records.reverse()
   return { records, total }
 }
 
@@ -107,6 +131,7 @@ function recordMatches(record, needle) {
   }
   if (Array.isArray(record.sources)) {
     for (const source of record.sources) {
+      if (source === null || typeof source !== 'object') continue
       if (typeof source.title === 'string' && source.title.toLowerCase().includes(needle)) return true
       if (typeof source.url === 'string' && source.url.toLowerCase().includes(needle)) return true
     }
@@ -114,12 +139,16 @@ function recordMatches(record, needle) {
   return false
 }
 
-/** True once the peer has gone away or the response was already sent. */
+/** @param {import('node:http').ServerResponse | undefined} response @returns {boolean} */
 function isClosed(response) {
   return response?.writableEnded === true || response?.destroyed === true
 }
 
-/** Write one JSON response, unless the socket is already gone. */
+/**
+ * @param {import('node:http').ServerResponse} response
+ * @param {number} status
+ * @param {unknown} payload
+ */
 function sendJson(response, status, payload) {
   if (isClosed(response)) return
   const body = JSON.stringify(payload)
@@ -135,17 +164,31 @@ function sendJson(response, status, payload) {
  * Answer one log-browser request.
  *
  * @param {() => string} getFile - returns the current active log path.
+ * @param {any} connection - the host's connection service.
+ * @param {() => boolean} isEnabled - live master-switch getter.
  * @param {any} request - incoming request.
  * @param {any} response - outgoing response.
  */
-async function handleLogBrowser(getFile, request, response) {
+async function handleLogBrowser(getFile, connection, isEnabled, request, response) {
+  if (isClosed(response)) return
+  if (!isEnabled()) {
+    sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
+    return
+  }
   if (request.method !== 'GET') {
     response.writeHead(405, { allow: 'GET' })
     response.end()
     return
   }
-  if (!isTrustedQuickSearchRequest(request)) {
-    sendJson(response, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'request is not trusted' } })
+  const rejection = getRouteRejection(connection, request)
+  if (rejection !== undefined) {
+    sendJson(response, rejection, {
+      ok: false,
+      error: {
+        code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        message: rejection === 401 ? 'authentication is required' : 'request is forbidden',
+      },
+    })
     return
   }
   const needle = paramOf(request, 'q').trim().toLowerCase()
@@ -159,7 +202,7 @@ async function handleLogBrowser(getFile, request, response) {
     sendJson(response, 200, {
       ok: false,
       error: {
-        code: typeof error?.code === 'string' ? error.code : 'LOG_READ_ERROR',
+        code: getErrorCode(error) ?? 'LOG_READ_ERROR',
         message: error instanceof Error ? error.message : String(error),
       },
     })
@@ -171,17 +214,21 @@ async function handleLogBrowser(getFile, request, response) {
  *
  * @param {any} ctx - host plugin context.
  * @param {() => string} getFile - returns the current active log path.
+ * @param {() => boolean} [isEnabled] - live master-switch getter.
  */
-export function installLogBrowserRoute(ctx, getFile) {
+export function installLogBrowserRoute(ctx, getFile, isEnabled = () => true) {
   if (typeof ctx?.inject !== 'function') return
   const getter = typeof getFile === 'function' ? getFile : () => ''
-  ctx.inject(['webServer'], (scope) => {
+  ctx.inject(['webServer', 'connection'], (/** @type {any} */ scope) => {
     scope.effect(
       () =>
         scope.webServer.register({
           kind: 'exact',
           path: LOG_BROWSER_PATH,
-          handler: (request, response) => handleLogBrowser(getter, request, response),
+          handler: (
+            /** @type {import('node:http').IncomingMessage} */ request,
+            /** @type {import('node:http').ServerResponse} */ response,
+          ) => handleLogBrowser(getter, scope.connection, isEnabled, request, response),
         }),
       'web-search-insights: log browser route',
     )

@@ -19,7 +19,11 @@ export function normalizeQueries(queries) {
   return queries.filter((query) => typeof query === 'string' && query.trim() !== '')
 }
 
-/** Copy the session/model metadata shared by every observed tool record. */
+/**
+ * Copy the session/model metadata shared by every observed tool record.
+ * @param {any} exec
+ * @param {Record<string, any>} record
+ */
 function applyAgent(exec, record) {
   const agent = exec.agent
   if (agent !== null && typeof agent === 'object') {

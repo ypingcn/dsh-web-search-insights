@@ -19,7 +19,7 @@ import { createReadStream } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { isTrustedQuickSearchRequest } from './quick-search.js'
+import { getErrorCode, getRouteRejection } from './quick-search.js'
 import { ROTATION_SUFFIX } from './writer.js'
 
 /** Exact route path used by the browser half. */
@@ -43,7 +43,110 @@ const CACHE_TTL_MS = 60_000
 /** Result cache entries kept; older entries are evicted first. */
 const CACHE_MAX_ENTRIES = 8
 
+/**
+ * One retained keyword and its occurrence count.
+ *
+ * @typedef {object} KeywordEntry
+ * @property {string} text
+ * @property {number} count
+ */
+
+/** Distinct-key cap and dropped-occurrence counter for one keyword mode. */
+/**
+ * @typedef {object} KeywordState
+ * @property {number} maxKeywords
+ * @property {number} overflow
+ */
+
+/** Counters accumulated for one calendar day. */
+/**
+ * @typedef {object} DayBucket
+ * @property {string} day
+ * @property {number} calls
+ * @property {number} queries
+ * @property {number} failedCalls
+ * @property {number} sources
+ */
+
+/** Mutable counters shared by every file in one aggregation pass. */
+/**
+ * @typedef {object} ScanTotals
+ * @property {number} calls
+ * @property {number} queries
+ * @property {Set<string>} sessions
+ * @property {number} failedCalls
+ * @property {number} sources
+ */
+
+/** State threaded through the JSONL scanner. */
+/**
+ * @typedef {object} ScanState
+ * @property {(date: Date) => string} dayOf
+ * @property {Set<string>} daySet
+ * @property {Map<string, DayBucket>} buckets
+ * @property {Map<string, Set<string>>} daySessions
+ * @property {ScanTotals} totals
+ * @property {Map<string, KeywordEntry>} queryMap
+ * @property {KeywordState} queryState
+ * @property {number} queryOccurrences
+ * @property {number} termTotal
+ * @property {string | undefined} earliestTs
+ * @property {number} matched
+ * @property {number} unreadable
+ */
+
+/** Fully normalized input to the wire-payload shaper. */
+/**
+ * @typedef {object} AggregateInput
+ * @property {string} timeZone
+ * @property {string} from
+ * @property {string} to
+ * @property {number} now
+ * @property {Map<string, DayBucket>} buckets
+ * @property {Map<string, Set<string>>} daySessions
+ * @property {ScanTotals} totals
+ * @property {number} matched
+ * @property {number} unreadable
+ * @property {number} fileCount
+ * @property {string | undefined} earliestTs
+ * @property {(date: Date) => string} dayOf
+ * @property {Map<string, KeywordEntry>} queryMap
+ * @property {number} queryTotal
+ * @property {KeywordState} queryState
+ * @property {Map<string, KeywordEntry>} termMap
+ * @property {number} termTotal
+ * @property {KeywordState} termState
+ */
+
+/** One top-N keyword distribution. */
+/**
+ * @typedef {object} KeywordRanking
+ * @property {number} total
+ * @property {number} distinct
+ * @property {number} overflow
+ * @property {KeywordEntry[]} items
+ */
+
+/** One day in the wire payload. */
+/**
+ * @typedef {DayBucket & { sessions: number }} DayResult
+ */
+
+/** Statistics payload returned by the host route. */
+/**
+ * @typedef {object} AggregateResult
+ * @property {string} timeZone
+ * @property {string} from
+ * @property {string} to
+ * @property {string} generatedAt
+ * @property {{ files: number, unreadableFiles: number, matchedRecords: number, earliestDay?: string }} coverage
+ * @property {{ calls: number, queries: number, sessions: number, failedCalls: number, sources: number }} totals
+ * @property {DayResult[]} daily
+ * @property {{ queries: KeywordRanking, terms: KeywordRanking }} keywords
+ */
+
 /** Date fields used for the `YYYY-MM-DD` day key. */
+/** @type {Intl.DateTimeFormatOptions} */
 const DAY_OPTIONS = { year: 'numeric', month: '2-digit', day: '2-digit' }
 
 /** Terms are split on whitespace and common CJK / ASCII punctuation. */
@@ -51,6 +154,7 @@ const TERM_SPLIT =
   /[\s,，。、;；:：/|·\-—–_"'“”‘’()（）\[\]{}<>《》!?！？]+/u
 
 /** Very common English words that add no signal to a keyword ranking. */
+/** @type {Set<string>} */
 const STOPWORDS = new Set([
   'a',
   'an',
@@ -97,10 +201,13 @@ const STOPWORDS = new Set([
   'with',
 ])
 
-/** @type {Map<string, { at: number, value: ReturnType<typeof shapeResult> }>} */
+/** @type {Map<string, { at: number, value: AggregateResult }>} */
 const cache = new Map()
 
 /** Host timezone, used when the browser sends none or an invalid one. */
+/**
+ * @returns {string}
+ */
 function hostTimeZone() {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
@@ -127,14 +234,22 @@ export function resolveTimeZone(value) {
 }
 
 /** Two-digit zero padding. */
+/**
+ * @param {number} value
+ * @returns {string}
+ */
 function pad2(value) {
   return value < 10 ? `0${value}` : String(value)
 }
 
 /** Build a formatter that maps an instant to a `YYYY-MM-DD` day in a zone. */
+/**
+ * @param {string} timeZone
+ * @returns {(date: Date) => string}
+ */
 function dayFormatter(timeZone) {
   const formatter = new Intl.DateTimeFormat('en-CA', { ...DAY_OPTIONS, timeZone })
-  return (date) => {
+  return (/** @type {Date} */ date) => {
     let year = ''
     let month = ''
     let day = ''
@@ -161,6 +276,7 @@ function dayFormatter(timeZone) {
 export function buildDayWindow(timeZone, days, now) {
   const dayOf = dayFormatter(timeZone)
   const [year, month, day] = dayOf(new Date(now)).split('-').map(Number)
+  /** @type {string[]} */
   const labels = []
   for (let offset = days - 1; offset >= 0; offset -= 1) {
     const date = new Date(Date.UTC(year, month - 1, day - offset))
@@ -170,13 +286,21 @@ export function buildDayWindow(timeZone, days, now) {
 }
 
 /** Clamp a raw `days` value into the accepted range. */
+/**
+ * @param {string | number | undefined} value
+ * @returns {number}
+ */
 export function clampDays(value) {
-  const parsed = Number.parseInt(value, 10)
+  const parsed = Number.parseInt(/** @type {string} */ (value), 10)
   if (!Number.isFinite(parsed) || parsed <= 0) return STATS_DEFAULT_DAYS
   return Math.min(parsed, STATS_MAX_DAYS)
 }
 
 /** NFKC + trim + collapse internal whitespace. */
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function normalizeQuery(value) {
   if (typeof value !== 'string') return ''
   return value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
@@ -192,6 +316,7 @@ export function normalizeQuery(value) {
  * @returns {string[]} lowercase terms, in order, duplicates preserved.
  */
 export function splitTerms(query) {
+  /** @type {string[]} */
   const terms = []
   for (const raw of query.split(TERM_SPLIT)) {
     const term = raw.normalize('NFKC').toLowerCase()
@@ -215,11 +340,12 @@ export async function listLogFiles(activeFile) {
   if (typeof activeFile !== 'string' || activeFile === '') return []
   const directory = dirname(activeFile)
   const prefix = `${basename(activeFile)}.`
+  /** @type {string[]} */
   let names
   try {
     names = await readdir(directory)
   } catch (error) {
-    if (error?.code !== 'ENOENT') throw error
+    if (getErrorCode(error) !== 'ENOENT') throw error
     names = []
   }
   /** @type {Array<{ path: string, mtimeMs: number }>} */
@@ -230,6 +356,7 @@ export async function listLogFiles(activeFile) {
     found.push({ path: join(directory, name), mtimeMs: 0 })
   }
   found.push({ path: activeFile, mtimeMs: 0 })
+  /** @type {Array<{ path: string, mtimeMs: number }>} */
   const files = []
   for (const entry of found) {
     try {
@@ -237,14 +364,21 @@ export async function listLogFiles(activeFile) {
       if (!info.isFile()) continue
       files.push({ path: entry.path, mtimeMs: info.mtimeMs })
     } catch (error) {
-      if (error?.code !== 'ENOENT') throw error
+      if (getErrorCode(error) !== 'ENOENT') throw error
     }
   }
   files.sort((left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path))
   return files.map((entry) => entry.path)
 }
 
-/** Add one keyword occurrence while enforcing the distinct-key cap. */
+/**
+ * Add one keyword occurrence while enforcing the distinct-key cap.
+ * @param {Map<string, KeywordEntry>} map
+ * @param {string} key
+ * @param {string} text
+ * @param {number} weight
+ * @param {KeywordState} state
+ */
 function addKeyword(map, key, text, weight, state) {
   const current = map.get(key)
   if (current !== undefined) {
@@ -264,6 +398,12 @@ function addKeyword(map, key, text, weight, state) {
  * `overflow` counts occurrences whose key was dropped once the distinct-key
  * cap was reached; `distinct` stays the number of keys actually retained, so
  * the panel never implies knowledge it does not have.
+ *
+ * @param {Map<string, KeywordEntry>} map
+ * @param {number} total
+ * @param {number} overflow
+ * @param {number} top
+ * @returns {KeywordRanking}
  */
 function rankKeywords(map, total, overflow, top) {
   const items = [...map.values()]
@@ -276,13 +416,18 @@ function rankKeywords(map, total, overflow, top) {
   return { total, distinct: map.size, overflow, items }
 }
 
-/** Read one JSONL file and fold its in-window `web_search` records. */
+/**
+ * Read one JSONL file and fold its in-window `web_search` records.
+ * @param {string} file
+ * @param {ScanState} state
+ */
 async function scanFile(file, state) {
+  /** @type {ReturnType<typeof createReadStream> | undefined} */
   let stream
   try {
     await stat(file)
   } catch (error) {
-    if (error?.code !== 'ENOENT') state.unreadable += 1
+    if (getErrorCode(error) !== 'ENOENT') state.unreadable += 1
     return
   }
   try {
@@ -308,11 +453,14 @@ async function scanFile(file, state) {
       if (!state.daySet.has(day)) continue
       state.matched += 1
       const bucket = state.buckets.get(day)
+      if (bucket === undefined) continue
+      bucket.calls += 1
+      state.totals.calls += 1
       // A failed call still belongs to a session, so it counts toward the
       // session metric even though it contributes no queries or sources.
       if (typeof record.sessionId === 'string' && record.sessionId !== '') {
         state.totals.sessions.add(record.sessionId)
-        if (state.daySessions.has(day)) state.daySessions.get(day).add(record.sessionId)
+        state.daySessions.get(day)?.add(record.sessionId)
       }
       if (record.ok === false) {
         bucket.failedCalls += 1
@@ -334,10 +482,8 @@ async function scanFile(file, state) {
         : Array.isArray(record.sources)
           ? record.sources.length
           : 0
-      bucket.calls += 1
       bucket.queries += queries.length
       bucket.sources += sources
-      state.totals.calls += 1
       state.totals.queries += queries.length
       state.totals.sources += sources
 
@@ -364,22 +510,27 @@ async function scanFile(file, state) {
 export async function aggregateLogs(files, options = {}) {
   const days = clampDays(options.days ?? STATS_DEFAULT_DAYS)
   const timeZone = resolveTimeZone(options.timeZone)
-  const now = Number.isFinite(options.now) ? options.now : Date.now()
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
   const maxKeywords =
-    Number.isInteger(options.maxKeywords) && options.maxKeywords > 0
+    typeof options.maxKeywords === 'number' &&
+    Number.isInteger(options.maxKeywords) &&
+    options.maxKeywords > 0
       ? options.maxKeywords
       : STATS_MAX_KEYWORDS
 
   const dayOf = dayFormatter(timeZone)
   const labels = buildDayWindow(timeZone, days, now)
+  /** @type {Map<string, DayBucket>} */
   const buckets = new Map(
     labels.map((day) => [
       day,
       { day, calls: 0, queries: 0, failedCalls: 0, sources: 0 },
     ]),
   )
+  /** @type {Map<string, Set<string>>} */
   const daySessions = new Map(labels.map((day) => [day, new Set()]))
 
+  /** @type {ScanState} */
   const state = {
     dayOf,
     daySet: new Set(labels),
@@ -399,6 +550,7 @@ export async function aggregateLogs(files, options = {}) {
 
   // Terms are derived from the retained whole queries, weighted by how often
   // each query appeared, so one scan serves both modes.
+  /** @type {Map<string, KeywordEntry>} */
   const termMap = new Map()
   const termState = { maxKeywords, overflow: 0 }
   for (const entry of state.queryMap.values()) {
@@ -430,7 +582,7 @@ export async function aggregateLogs(files, options = {}) {
   })
 }
 
-/** Build the wire payload from the scan state. */
+/** @param {AggregateInput} result @returns {AggregateResult} */
 function shapeResult(result) {
   return {
     timeZone: result.timeZone,
@@ -472,31 +624,29 @@ function shapeResult(result) {
   }
 }
 
-/** Read one request query parameter as a decoded string. */
+/**
+ * Read one request query parameter as a decoded string.
+ * @param {import('node:http').IncomingMessage} request
+ * @param {string} name
+ * @returns {string}
+ */
 function paramOf(request, name) {
   const url = request?.url ?? ''
   const index = url.indexOf('?')
   if (index < 0) return ''
-  const query = url.slice(index + 1)
-  for (const pair of query.split('&')) {
-    const equal = pair.indexOf('=')
-    const key = equal < 0 ? pair : pair.slice(0, equal)
-    try {
-      if (decodeURIComponent(key) !== name) continue
-      return equal < 0 ? '' : decodeURIComponent(pair.slice(equal + 1).replace(/\+/gu, ' '))
-    } catch {
-      continue
-    }
-  }
-  return ''
+  return new URLSearchParams(url.slice(index + 1)).get(name) ?? ''
 }
 
-/** True once the peer has gone away or the response was already sent. */
+/** @param {import('node:http').ServerResponse | undefined} response @returns {boolean} */
 function isClosed(response) {
   return response?.writableEnded === true || response?.destroyed === true
 }
 
-/** Write one JSON response, unless the socket is already gone. */
+/**
+ * @param {import('node:http').ServerResponse} response
+ * @param {number} status
+ * @param {unknown} payload
+ */
 function sendJson(response, status, payload) {
   if (isClosed(response)) return
   const body = JSON.stringify(payload)
@@ -508,8 +658,9 @@ function sendJson(response, status, payload) {
   response.end(body)
 }
 
-/** Signature of the current log set, used as the cache key. */
+/** @param {string[]} files @returns {Promise<string>} */
 async function signatureOf(files) {
+  /** @type {string[]} */
   const parts = []
   for (const file of files) {
     try {
@@ -522,12 +673,12 @@ async function signatureOf(files) {
   return parts.join('|')
 }
 
-/** Store a result, evicting the oldest entry when the cache is full. */
+/** @param {string} key @param {AggregateResult} value */
 function remember(key, value) {
   cache.set(key, { at: Date.now(), value })
   while (cache.size > CACHE_MAX_ENTRIES) {
     const oldest = cache.keys().next().value
-    cache.delete(oldest)
+    if (oldest !== undefined) cache.delete(oldest)
   }
 }
 
@@ -535,17 +686,31 @@ function remember(key, value) {
  * Answer one statistics request.
  *
  * @param {() => string} getFile - returns the current active log path.
- * @param {any} request - incoming request.
- * @param {any} response - outgoing response.
+ * @param {any} connection - the host's connection service.
+ * @param {() => boolean} isEnabled - live master-switch getter.
+ * @param {import('node:http').IncomingMessage} request - incoming request.
+ * @param {import('node:http').ServerResponse} response - outgoing response.
  */
-async function handleStats(getFile, request, response) {
+async function handleStats(getFile, connection, isEnabled, request, response) {
+  if (isClosed(response)) return
+  if (!isEnabled()) {
+    sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
+    return
+  }
   if (request.method !== 'GET') {
     response.writeHead(405, { allow: 'GET' })
     response.end()
     return
   }
-  if (!isTrustedQuickSearchRequest(request)) {
-    sendJson(response, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'request is not trusted' } })
+  const rejection = getRouteRejection(connection, request)
+  if (rejection !== undefined) {
+    sendJson(response, rejection, {
+      ok: false,
+      error: {
+        code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        message: rejection === 401 ? 'authentication is required' : 'request is forbidden',
+      },
+    })
     return
   }
   try {
@@ -568,7 +733,7 @@ async function handleStats(getFile, request, response) {
     sendJson(response, 200, {
       ok: false,
       error: {
-        code: typeof error?.code === 'string' ? error.code : 'STATS_READ_ERROR',
+        code: getErrorCode(error) ?? 'STATS_READ_ERROR',
         message: error instanceof Error ? error.message : String(error),
       },
     })
@@ -580,17 +745,21 @@ async function handleStats(getFile, request, response) {
  *
  * @param {any} ctx - host plugin context.
  * @param {() => string} getFile - returns the current active log path.
+ * @param {() => boolean} [isEnabled] - live master-switch getter.
  */
-export function installStatsRoute(ctx, getFile) {
+export function installStatsRoute(ctx, getFile, isEnabled = () => true) {
   if (typeof ctx?.inject !== 'function') return
   const getter = typeof getFile === 'function' ? getFile : () => ''
-  ctx.inject(['webServer'], (scope) => {
+  ctx.inject(['webServer', 'connection'], (/** @type {any} */ scope) => {
     scope.effect(
       () =>
         scope.webServer.register({
           kind: 'exact',
           path: STATS_PATH,
-          handler: (request, response) => handleStats(getter, request, response),
+          handler: (
+            /** @type {import('node:http').IncomingMessage} */ request,
+            /** @type {import('node:http').ServerResponse} */ response,
+          ) => handleStats(getter, scope.connection, isEnabled, request, response),
         }),
       'web-search-insights: stats route',
     )

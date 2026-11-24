@@ -66,8 +66,7 @@ export function normalizeUrl(raw) {
 
   let host = url.hostname.toLowerCase()
   if (host.startsWith('www.')) host = host.slice(4)
-  const port =
-    url.port === '80' || url.port === '443' || url.port === '' ? '' : `:${url.port}`
+  const port = url.port === '' ? '' : `:${url.port}`
   const path = url.pathname.replace(/\/+$/u, '') || '/'
 
   const params = [...url.searchParams.entries()]
@@ -169,6 +168,17 @@ function readRerankScore(item) {
 }
 
 /**
+ * @typedef {object} NormalizedSource
+ * @property {string} key
+ * @property {string} url
+ * @property {string} title
+ * @property {string} [publishedAt]
+ * @property {string} [icon]
+ * @property {string} [authority]
+ * @property {number} [rerankScore]
+ */
+
+/**
  * Normalize one provider source list into deduplicated, matchable entries.
  *
  * Both consumers must agree on URL identity, so the JSONL recorder and the
@@ -182,23 +192,17 @@ function readRerankScore(item) {
  * preserved when present and ignored when absent.
  *
  * @param {unknown} list - raw provider sources.
- * @returns {Array<{
- *   key: string,
- *   url: string,
- *   title: string,
- *   publishedAt?: string,
- *   icon?: string,
- *   authority?: string,
- *   rerankScore?: number,
- * }>} deduplicated sources.
+ * @returns {NormalizedSource[]} deduplicated sources.
  */
 export function normalizeSources(list) {
   if (!Array.isArray(list)) return []
-  /** @type {Array<any>} */
+  /** @type {NormalizedSource[]} */
   const sources = []
+  /** @type {Set<string>} */
   const seen = new Set()
-  for (const item of list) {
-    if (item === null || typeof item !== 'object') continue
+  for (const raw of list) {
+    if (raw === null || typeof raw !== 'object') continue
+    const item = /** @type {Record<string, unknown>} */ (raw)
     const rawUrl = typeof item.url === 'string' ? item.url : ''
     const key = normalizeUrl(rawUrl)
     if (key === '' || seen.has(key)) continue
@@ -228,5 +232,5 @@ export function normalizeSources(list) {
  */
 export function readSources(meta) {
   if (meta === null || typeof meta !== 'object') return []
-  return normalizeSources(meta.sources)
+  return normalizeSources(/** @type {Record<string, unknown>} */ (meta).sources)
 }

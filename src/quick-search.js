@@ -12,9 +12,6 @@
 /** Exact route path used by the browser half. */
 export const QUICK_SEARCH_PATH = '/api/dsh-web-search-insights/quick-search'
 
-/** Request header proving the caller went through the plugin's browser code. */
-export const QUICK_SEARCH_HEADER = 'x-dsh-web-search-insights'
-
 /** Result limits the view offers. */
 export const QUICK_SEARCH_LIMITS = [5, 10, 15, 20]
 
@@ -33,51 +30,41 @@ const QUERY_MAX_CHARS = 500
 /** Largest accepted request body, in bytes. */
 const BODY_MAX_BYTES = 4096
 
-/** True for a remote address the host itself owns. */
-function isLoopback(address) {
-  return typeof address === 'string' && /^(?:::1|::ffff:127\.|127\.)/.test(address)
-}
-
-/** Read one request header as a trimmed string. */
-function headerOf(request, name) {
-  const value = request?.headers?.[name]
-  return Array.isArray(value) ? value[0] ?? '' : typeof value === 'string' ? value : ''
+/**
+ * Read a string error code from an unknown thrown value.
+ * @param {unknown} error
+ * @returns {string | undefined}
+ */
+export function getErrorCode(error) {
+  if (error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code
+  }
+  return undefined
 }
 
 /**
- * Whether the request came from the plugin's browser code on this host.
- * Mirrors the safety checks third-party settings routes use: same-origin,
- * loopback socket, and an explicit plugin header.
+ * Return the host's authentication rejection, failing closed.
+ * @param {any} connection
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {401 | 403 | undefined}
  */
-export function isTrustedQuickSearchRequest(request) {
-  if (headerOf(request, QUICK_SEARCH_HEADER) !== '1') return false
-  if (!isLoopback(request?.socket?.remoteAddress)) return false
-  const site = headerOf(request, 'sec-fetch-site')
-  if (site !== '' && site !== 'same-origin') return false
-  const host = headerOf(request, 'host')
-  if (host === '') return false
-  const origin = headerOf(request, 'origin')
-  if (origin === '') {
-    try {
-      return isLoopback(new URL(`http://${host}`).hostname)
-    } catch {
-      return false
-    }
-  }
+export function getRouteRejection(connection, request) {
   try {
-    const parsed = new URL(origin)
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      isLoopback(parsed.hostname) &&
-      parsed.host === host
-    )
+    if (typeof connection?.requestRejection !== 'function') return 403
+    const rejection = connection.requestRejection(request)
+    return rejection === undefined ? undefined : rejection === 401 ? 401 : 403
   } catch {
-    return false
+    return 403
   }
 }
 
-/** Read a JSON body with a hard size cap. */
+/**
+ * Read a JSON body with a hard size cap.
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {Promise<any>}
+ */
 async function readJsonBody(request) {
+  /** @type {Buffer[]} */
   const chunks = []
   let bytes = 0
   for await (const chunk of request) {
@@ -90,12 +77,16 @@ async function readJsonBody(request) {
   return text === '' ? {} : JSON.parse(text)
 }
 
-/** True once the peer has gone away or the response was already sent. */
+/** @param {import('node:http').ServerResponse | undefined} response @returns {boolean} */
 function isClosed(response) {
   return response?.writableEnded === true || response?.destroyed === true
 }
 
-/** Write one JSON response, unless the socket is already gone. */
+/**
+ * @param {import('node:http').ServerResponse} response
+ * @param {number} status
+ * @param {unknown} payload
+ */
 function sendJson(response, status, payload) {
   if (isClosed(response)) return
   const body = JSON.stringify(payload)
@@ -107,26 +98,52 @@ function sendJson(response, status, payload) {
   response.end(body)
 }
 
-/** Keep only the fields the view renders. */
+/**
+ * @typedef {object} QuickSearchSource
+ * @property {string} url
+ * @property {string} [title]
+ * @property {string} [snippet]
+ * @property {string} [publishedAt]
+ */
+
+/**
+ * Keep only renderable fields backed by an absolute HTTP(S) URL.
+ * @param {unknown} source
+ * @returns {QuickSearchSource | undefined}
+ */
 function projectSource(source) {
+  if (source === null || typeof source !== 'object') return undefined
+  const value = /** @type {Record<string, unknown>} */ (source)
+  if (typeof value.url !== 'string') return undefined
+  try {
+    const url = new URL(value.url)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  } catch {
+    return undefined
+  }
   return {
-    url: source.url,
-    ...(typeof source.title === 'string' && source.title !== '' ? { title: source.title } : {}),
-    ...(typeof source.snippet === 'string' && source.snippet !== '' ? { snippet: source.snippet } : {}),
-    ...(typeof source.publishedAt === 'string' && source.publishedAt !== ''
-      ? { publishedAt: source.publishedAt }
+    url: value.url,
+    ...(typeof value.title === 'string' && value.title !== '' ? { title: value.title } : {}),
+    ...(typeof value.snippet === 'string' && value.snippet !== '' ? { snippet: value.snippet } : {}),
+    ...(typeof value.publishedAt === 'string' && value.publishedAt !== ''
+      ? { publishedAt: value.publishedAt }
       : {}),
   }
 }
 
-/** Validate one search request; returns `{ query, limit }` or an error sentence. */
+/**
+ * Validate one search request.
+ * @param {unknown} body
+ * @returns {{ query: string, limit: number } | { error: string }}
+ */
 export function readQuickSearchRequest(body) {
-  const query = typeof body?.query === 'string' ? body.query.trim() : ''
+  const value = body !== null && typeof body === 'object' ? /** @type {Record<string, unknown>} */ (body) : {}
+  const query = typeof value.query === 'string' ? value.query.trim() : ''
   if (query === '') return { error: 'query must be a non-empty string' }
   if (query.length > QUERY_MAX_CHARS) return { error: `query must be at most ${QUERY_MAX_CHARS} characters` }
-  const rawLimit = body?.limit
+  const rawLimit = value.limit
   const limit = rawLimit === undefined ? QUICK_SEARCH_DEFAULT_LIMIT : rawLimit
-  if (!QUICK_SEARCH_LIMITS.includes(limit)) {
+  if (typeof limit !== 'number' || !QUICK_SEARCH_LIMITS.includes(limit)) {
     return { error: `limit must be one of ${QUICK_SEARCH_LIMITS.join(', ')}` }
   }
   return { query, limit }
@@ -136,19 +153,33 @@ export function readQuickSearchRequest(body) {
  * Answer one quick-search request through the DSH web seam.
  *
  * @param {any} web - the host's `web` service.
+ * @param {any} connection - the host's connection service.
+ * @param {() => boolean} isEnabled - live master-switch getter.
  * @param {any} request - incoming request.
  * @param {any} response - outgoing response.
  * @param {{ timeoutMs: number, maxConcurrent: number, gate: { active: number } }} limits -
  *   per-route timeout, concurrency cap, and its shared counter.
  */
-async function handleQuickSearch(web, request, response, limits) {
+async function handleQuickSearch(web, connection, isEnabled, request, response, limits) {
+  if (isClosed(response)) return
+  if (!isEnabled()) {
+    sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
+    return
+  }
   if (request.method !== 'POST') {
     response.writeHead(405, { allow: 'POST' })
     response.end()
     return
   }
-  if (!isTrustedQuickSearchRequest(request)) {
-    sendJson(response, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'request is not trusted' } })
+  const rejection = getRouteRejection(connection, request)
+  if (rejection !== undefined) {
+    sendJson(response, rejection, {
+      ok: false,
+      error: {
+        code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        message: rejection === 401 ? 'authentication is required' : 'request is forbidden',
+      },
+    })
     return
   }
   let body
@@ -162,7 +193,7 @@ async function handleQuickSearch(web, request, response, limits) {
     return
   }
   const parsed = readQuickSearchRequest(body)
-  if (parsed.error !== undefined) {
+  if ('error' in parsed) {
     sendJson(response, 400, { ok: false, error: { code: 'BAD_REQUEST', message: parsed.error } })
     return
   }
@@ -180,6 +211,7 @@ async function handleQuickSearch(web, request, response, limits) {
 
   const controller = new AbortController()
   let timedOut = false
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer
   // A prematurely closed response means nobody is listening any more; abort the
   // provider call instead of letting it finish into a dead socket.
@@ -194,7 +226,7 @@ async function handleQuickSearch(web, request, response, limits) {
         timedOut = true
         controller.abort()
         const error = new Error(`search timed out after ${limits.timeoutMs}ms`)
-        error.code = 'QUICK_SEARCH_TIMEOUT'
+        Object.assign(error, { code: 'QUICK_SEARCH_TIMEOUT' })
         reject(error)
       }, limits.timeoutMs)
     })
@@ -204,13 +236,23 @@ async function handleQuickSearch(web, request, response, limits) {
       web.search({ query: parsed.query, maxResults: parsed.limit }, controller.signal),
     )
     search.catch(() => {})
+    // A route timeout only stops waiting. Until the provider actually settles,
+    // it still owns resources and must continue to count against the cap.
+    const releaseSlot = () => {
+      limits.gate.active -= 1
+    }
+    search.then(releaseSlot, releaseSlot)
     const result = await Promise.race([search, timeout])
     // The view renders sources only; the provider's synthesized `content` is
     // deliberately not forwarded to keep the response small.
     sendJson(response, 200, {
       ok: true,
       value: {
-        sources: Array.isArray(result?.sources) ? result.sources.map(projectSource) : [],
+        sources: Array.isArray(result?.sources)
+          ? result.sources
+              .map((/** @type {unknown} */ source) => projectSource(source))
+              .filter((/** @type {QuickSearchSource | undefined} */ source) => source !== undefined)
+          : [],
         truncated: result?.truncated === true,
       },
     })
@@ -218,18 +260,13 @@ async function handleQuickSearch(web, request, response, limits) {
     sendJson(response, timedOut ? 504 : 200, {
       ok: false,
       error: {
-        code: timedOut
-          ? 'QUICK_SEARCH_TIMEOUT'
-          : typeof error?.code === 'string'
-            ? error.code
-            : 'WEB_PROVIDER_ERROR',
+        code: timedOut ? 'QUICK_SEARCH_TIMEOUT' : (getErrorCode(error) ?? 'WEB_PROVIDER_ERROR'),
         message: error instanceof Error ? error.message : String(error),
       },
     })
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     if (typeof response?.off === 'function') response.off('close', onClose)
-    limits.gate.active -= 1
   }
 }
 
@@ -240,26 +277,36 @@ async function handleQuickSearch(web, request, response, limits) {
  * @param {any} ctx - host plugin context.
  * @param {{ timeoutMs?: number, maxConcurrent?: number }} [options] - safety
  *   limits; mainly overridden by tests.
+ * @param {() => boolean} [isEnabled] - live master-switch getter.
  */
-export function installQuickSearchRoute(ctx, options = {}) {
+export function installQuickSearchRoute(ctx, options = {}, isEnabled = () => true) {
   if (typeof ctx?.inject !== 'function') return
   const timeoutMs =
-    Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? options.timeoutMs
       : QUICK_SEARCH_TIMEOUT_MS
   const maxConcurrent =
-    Number.isInteger(options?.maxConcurrent) && options.maxConcurrent > 0
+    typeof options.maxConcurrent === 'number' &&
+    Number.isInteger(options.maxConcurrent) &&
+    options.maxConcurrent > 0
       ? options.maxConcurrent
       : QUICK_SEARCH_MAX_CONCURRENT
   const gate = { active: 0 }
-  ctx.inject(['web', 'webServer'], (scope) => {
+  ctx.inject(['web', 'webServer', 'connection'], (/** @type {any} */ scope) => {
     scope.effect(
       () =>
         scope.webServer.register({
           kind: 'exact',
           path: QUICK_SEARCH_PATH,
-          handler: (request, response) =>
-            handleQuickSearch(scope.web, request, response, { timeoutMs, maxConcurrent, gate }),
+          handler: (
+            /** @type {import('node:http').IncomingMessage} */ request,
+            /** @type {import('node:http').ServerResponse} */ response,
+          ) =>
+            handleQuickSearch(scope.web, scope.connection, isEnabled, request, response, {
+              timeoutMs,
+              maxConcurrent,
+              gate,
+            }),
         }),
       'web-search-insights: quick search route',
     )

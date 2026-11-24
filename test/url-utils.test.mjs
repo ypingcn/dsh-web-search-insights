@@ -13,6 +13,10 @@ assert.equal(
   'https://example.com/a?a=1&b=2',
 )
 assert.equal(normalizeUrl('https://example.com/'), 'https://example.com/')
+assert.equal(normalizeUrl('http://example.com:80/a'), 'http://example.com/a')
+assert.equal(normalizeUrl('https://example.com:443/a'), 'https://example.com/a')
+assert.equal(normalizeUrl('http://example.com:443/a'), 'http://example.com:443/a')
+assert.equal(normalizeUrl('https://example.com:80/a'), 'https://example.com:80/a')
 assert.equal(normalizeUrl('ftp://example.com/a'), '')
 assert.equal(normalizeUrl('not a url'), '')
 

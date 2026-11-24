@@ -23,6 +23,7 @@
       "default": "./src/index.js"
     },
     "./client": {
+      "types": "./lib/client.d.ts",
       "default": "./lib/client.js"
     },
     "./package.json": "./package.json",
@@ -31,14 +32,16 @@
   "files": [
     "src",
     "lib/client.js",
+    "lib/client.d.ts",
     "cordis.patch.yml",
     "README.md",
     "docs/screenshots",
     "locale/*.json"
   ],
   "scripts": {
-    "test": "node test/url-utils.test.mjs && node test/projection.test.mjs && node test/client.test.mjs && node test/quick-search.test.mjs && node test/log-browser.test.mjs && node test/stats.test.mjs && node test/unit.mjs",
-    "check": "node --check lib/client.js"
+    "test": "node test/url-utils.test.mjs && node test/projection.test.mjs && node test/client.test.mjs && node test/client-behavior.test.mjs && node test/quick-search.test.mjs && node test/log-browser.test.mjs && node test/stats.test.mjs && node test/unit.mjs",
+    "check": "node --check lib/client.js",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
@@ -86,5 +89,13 @@
     "statistics",
     "citations"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@types/node": "22.19.0",
+    "react": "19.3.1",
+    "react-test-renderer": "19.3.1",
+    "typescript": "5.9.3"
+  }
 }

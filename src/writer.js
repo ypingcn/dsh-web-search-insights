@@ -19,9 +19,14 @@ import { basename, dirname, join } from 'node:path'
 /** Suffix of a rotated file; also the guard for cleanup. Shared with the stats reader. */
 export const ROTATION_SUFFIX = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-\d+)?$/u
 
-/** Read a non-negative integer limit, falling back to "disabled". */
+/** @param {unknown} value @returns {number} */
 function readLimit(value) {
-  return Number.isInteger(value) && value >= 0 ? value : 0
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isMissing(error) {
+  return error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT'
 }
 
 /** ISO timestamp with filesystem-safe separators. */
@@ -37,9 +42,10 @@ export class JsonlWriter {
   #logger
   /** @type {Promise<void>} */
   #queue = Promise.resolve()
-  /** @type {Promise<void> | undefined} */
+  /** @type {Promise<string | undefined> | undefined} */
   #directoryReady
   /** Active file size; `undefined` until the first stat. */
+  /** @type {number | undefined} */
   #bytes
   /** Rotate when the active file would exceed this many bytes (0 = off). */
   #maxBytes = 0
@@ -115,13 +121,14 @@ export class JsonlWriter {
           await this.#prune()
         }
         await this.#ensureSize()
-        if (this.#maxBytes > 0 && this.#bytes > 0 && this.#bytes + bytes > this.#maxBytes) {
+        const currentBytes = /** @type {number} */ (this.#bytes)
+        if (this.#maxBytes > 0 && currentBytes > 0 && currentBytes + bytes > this.#maxBytes) {
           await this.#rotate()
         }
         // `mode` only applies on creation, so an existing log keeps its own
         // permissions while a new one is never group/world readable.
         await appendFile(this.#file, line, { encoding: 'utf8', mode: 0o600 })
-        this.#bytes += bytes
+        this.#bytes = /** @type {number} */ (this.#bytes) + bytes
       })
       .catch((error) => {
         this.#warn(`append to ${this.#file} failed`, error)
@@ -150,7 +157,7 @@ export class JsonlWriter {
     try {
       this.#bytes = (await stat(this.#file)).size
     } catch (error) {
-      if (error?.code !== 'ENOENT') this.#warn(`cannot stat ${this.#file}`, error)
+      if (!isMissing(error)) this.#warn(`cannot stat ${this.#file}`, error)
       this.#bytes = 0
     }
   }
@@ -165,7 +172,7 @@ export class JsonlWriter {
     try {
       await rename(this.#file, await this.#rotationTarget())
     } catch (error) {
-      if (error?.code !== 'ENOENT') {
+      if (!isMissing(error)) {
         this.#warn(`cannot rotate ${this.#file}`, error)
         return
       }
@@ -203,7 +210,7 @@ export class JsonlWriter {
       await stat(path)
       return true
     } catch (error) {
-      if (error?.code === 'ENOENT') return false
+      if (isMissing(error)) return false
       throw error
     }
   }

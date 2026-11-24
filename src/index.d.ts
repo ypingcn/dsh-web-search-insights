@@ -2,6 +2,7 @@
  * Type surface for dsh-web-search-insights.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type Schemastery from '@deepseek-ai/schemastery'
 
 export declare const name: 'web-search-insights'
 
@@ -10,7 +11,7 @@ export interface WebSearchLogRecord {
   v: 1
   /** ISO-8601 UTC time at which the tool call settled. */
   ts: string
-  tool: string
+  tool: 'web_search'
   callId: string
   rootCallId: string
   sessionId?: string
@@ -86,7 +87,82 @@ export interface Config {
   retentionDays?: number
 }
 
+/** Runtime schema, absent when the optional peer dependency cannot be resolved. */
+export declare const Config: Schemastery.Schema<Config> | undefined
+
+export interface NormalizedConfig {
+  enabled: boolean
+  file: string
+  recordErrors: boolean
+  quickSearchView: boolean
+  statsPanel: boolean
+  fetchEntry: boolean
+  maxSizeMb: number
+  maxBytes: number
+  maxFiles: number
+  retentionDays: number
+}
+
 export declare function apply(ctx: Context, config?: Config): () => Promise<void>
+
+export declare function normalizeQueries(queries: unknown): string[]
+
+export declare function buildRecord(
+  exec: any,
+  result: any,
+  options: NormalizedConfig,
+): WebInsightLogRecord | undefined
+
+export interface JsonlWriterLogger {
+  warn?: (message: string) => void
+}
+
+export interface JsonlWriterOptions {
+  maxBytes?: number
+  maxFiles?: number
+  retentionDays?: number
+}
+
+export declare class JsonlWriter {
+  constructor(file: string, logger?: JsonlWriterLogger, options?: JsonlWriterOptions)
+  readonly file: string
+  configure(options?: JsonlWriterOptions): void
+  append(record: WebInsightLogRecord | Record<string, unknown>): void
+  flush(): Promise<void>
+}
+
+export declare const webSearchInsightsDefinition: {
+  readonly key: 'webSearchInsights'
+  readonly stateVersion: 3
+  stateSchema: { parse(value: unknown): unknown }
+  init(header: unknown, inheritedEventCount: number): any
+  apply(state: any, event: any): any
+  wire: {
+    viewSchema: { parse(value: unknown): unknown }
+    view(state: any): any
+  }
+}
+
+export declare const LOG_BROWSER_PATH: '/api/dsh-web-search-insights/logs'
+
+export declare function installLogBrowserRoute(
+  ctx: Context,
+  getFile: () => string,
+  isEnabled?: () => boolean,
+): void
+
+export interface QuickSearchRouteOptions {
+  timeoutMs?: number
+  maxConcurrent?: number
+}
+
+export declare const QUICK_SEARCH_PATH: '/api/dsh-web-search-insights/quick-search'
+
+export declare function installQuickSearchRoute(
+  ctx: Context,
+  options?: QuickSearchRouteOptions,
+  isEnabled?: () => boolean,
+): void
 
 /** One day's counters in the statistics panel. */
 export interface SearchStatsDay {
@@ -139,4 +215,8 @@ export declare function aggregateLogs(
   options?: { days?: number; timeZone?: string; now?: number; maxKeywords?: number },
 ): Promise<SearchStats>
 
-export declare function installStatsRoute(ctx: Context, getFile: () => string): void
+export declare function installStatsRoute(
+  ctx: Context,
+  getFile: () => string,
+  isEnabled?: () => boolean,
+): void

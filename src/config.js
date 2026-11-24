@@ -11,6 +11,20 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
+/**
+ * @typedef {object} NormalizedConfig
+ * @property {boolean} enabled
+ * @property {string} file
+ * @property {boolean} recordErrors
+ * @property {boolean} quickSearchView
+ * @property {boolean} statsPanel
+ * @property {boolean} fetchEntry
+ * @property {number} maxSizeMb
+ * @property {number} maxBytes
+ * @property {number} maxFiles
+ * @property {number} retentionDays
+ */
+
 /** Default log directory; `~` expansion is supported. */
 export const DEFAULT_DIRECTORY = '~/.dsh/logs'
 
@@ -109,23 +123,34 @@ function assertConfigTypes(source) {
     throw new TypeError('web-search-insights: `maxSizeMb` must be a non-negative number')
   }
   for (const field of ['maxFiles', 'retentionDays']) {
-    if (source[field] !== undefined && (!Number.isInteger(source[field]) || source[field] < 0)) {
+    const value = source[field]
+    if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < 0)) {
       throw new TypeError(`web-search-insights: \`${field}\` must be a non-negative integer`)
     }
   }
 }
 
-/** Read a non-negative integer, falling back to the schema default. */
+/**
+ * Read a non-negative integer, falling back to the schema default.
+ * @param {unknown} value
+ * @param {number} fallback
+ * @returns {number}
+ */
 function readCount(value, fallback) {
-  return Number.isInteger(value) && value >= 0 ? value : fallback
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback
 }
 
-/** Read a non-negative MB value, falling back to the schema default. */
+/**
+ * Read a non-negative MB value, falling back to the schema default.
+ * @param {unknown} value
+ * @param {number} fallback
+ * @returns {number}
+ */
 function readMegabytes(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
-/** Convert a MB setting to the byte limit the writer consumes. */
+/** @param {number} value @returns {number} */
 function megabytesToBytes(value) {
   return Math.round(value * 1024 * 1024)
 }
@@ -138,21 +163,14 @@ function megabytesToBytes(value) {
  * `file` path is only used when no directory is set.
  *
  * @param {unknown} config - loaded plugin config.
- * @returns {{
- *   enabled: boolean,
- *   file: string,
- *   recordErrors: boolean,
- *   quickSearchView: boolean,
- *   statsPanel: boolean,
- *   fetchEntry: boolean,
- *   maxSizeMb: number,
- *   maxBytes: number,
- *   maxFiles: number,
- *   retentionDays: number,
- * }} normalized options.
+ * @returns {NormalizedConfig} normalized options.
  */
 export function normalizeConfig(config) {
-  const source = config !== null && typeof config === 'object' && !Array.isArray(config) ? config : {}
+  /** @type {Record<string, unknown>} */
+  const source =
+    config !== null && typeof config === 'object' && !Array.isArray(config)
+      ? /** @type {Record<string, unknown>} */ (config)
+      : {}
   assertConfigTypes(source)
   const directory =
     typeof source.directory === 'string' && source.directory.trim() !== ''
@@ -191,10 +209,10 @@ export function normalizeConfig(config) {
  */
 export function readConfigField(config, field) {
   if (config === null || typeof config !== 'object') return undefined
-  const value = config[field]
-  return value !== null && typeof value === 'object' && typeof value.get === 'function'
-    ? value.get()
-    : value
+  const value = /** @type {Record<string, unknown>} */ (config)[field]
+  if (value === null || typeof value !== 'object') return value
+  const reference = /** @type {{ get?: unknown }} */ (value)
+  return typeof reference.get === 'function' ? reference.get.call(value) : value
 }
 
 /**

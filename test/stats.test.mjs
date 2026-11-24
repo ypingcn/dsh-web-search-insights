@@ -125,7 +125,7 @@ assert.equal(shanghai.from, '2025-12-28')
 assert.equal(shanghai.to, '2026-01-03')
 assert.equal(shanghai.daily.length, 7)
 assert.deepEqual(shanghai.totals, {
-  calls: 3,
+  calls: 4,
   queries: 4,
   sessions: 3,
   failedCalls: 1,
@@ -139,7 +139,7 @@ const byDay = Object.fromEntries(shanghai.daily.map((entry) => [entry.day, entry
 // 15:30Z is 23:30 in Shanghai; 16:30Z is 00:30 the next day.
 assert.equal(byDay['2026-01-01'].calls, 1)
 assert.equal(byDay['2026-01-01'].queries, 2)
-assert.equal(byDay['2026-01-02'].calls, 2)
+assert.equal(byDay['2026-01-02'].calls, 3)
 assert.equal(byDay['2026-01-02'].queries, 2)
 assert.equal(byDay['2026-01-02'].failedCalls, 1)
 assert.equal(byDay['2026-01-02'].sessions, 3)
@@ -151,7 +151,7 @@ const utc = await aggregateLogs([logFile], { days: 7, timeZone: 'UTC', now })
 const utcByDay = Object.fromEntries(utc.daily.map((entry) => [entry.day, entry]))
 assert.equal(utcByDay['2026-01-01'].calls, 2)
 assert.equal(utcByDay['2026-01-01'].queries, 3)
-assert.equal(utcByDay['2026-01-02'].calls, 0)
+assert.equal(utcByDay['2026-01-02'].calls, 1)
 assert.equal(utc.daily.length, 7)
 
 // --- Keyword modes ---
@@ -217,7 +217,6 @@ assert.equal(clampDays('9999'), 365)
 
 // --- Route ---
 const trustedHeaders = {
-  'x-dsh-web-search-insights': '1',
   host: '127.0.0.1:3080',
   origin: 'http://127.0.0.1:3080',
   'sec-fetch-site': 'same-origin',
@@ -225,11 +224,21 @@ const trustedHeaders = {
 
 let route
 let activeFile = routeFile
+let rejection
+let enabled = true
+let authenticatedRequest
+const connection = {
+  requestRejection(request) {
+    authenticatedRequest = request
+    return rejection
+  },
+}
 const fakeCtx = {
   inject(services, factory) {
-    assert.deepEqual(services, ['webServer'])
+    assert.deepEqual(services, ['webServer', 'connection'])
     factory({
       effect: (fn) => fn(),
+      connection,
       webServer: {
         register(definition) {
           route = definition
@@ -240,15 +249,15 @@ const fakeCtx = {
   },
 }
 
-installStatsRoute(fakeCtx, () => activeFile)
+installStatsRoute(fakeCtx, () => activeFile, () => enabled)
 assert.equal(route.path, STATS_PATH)
 
-async function get({ days, tz, refresh, headers, remoteAddress, method = 'GET' } = {}) {
+async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method = 'GET' } = {}) {
   const params = new URLSearchParams()
   if (days !== undefined) params.set('days', String(days))
   if (tz !== undefined) params.set('tz', tz)
   if (refresh !== undefined) params.set('refresh', refresh)
-  const query = params.toString()
+  const query = rawQuery ?? params.toString()
   const request = {
     method,
     url: `${STATS_PATH}${query === '' ? '' : `?${query}`}`,
@@ -278,7 +287,7 @@ async function get({ days, tz, refresh, headers, remoteAddress, method = 'GET' }
   const { status, payload } = await get({ days: 7, tz: 'Asia/Shanghai' })
   assert.equal(status, 200)
   assert.equal(payload.ok, true)
-  assert.equal(payload.value.totals.calls, 2)
+  assert.equal(payload.value.totals.calls, 3)
   assert.equal(payload.value.totals.failedCalls, 1)
   assert.equal(payload.value.timeZone, 'Asia/Shanghai')
   assert.equal(payload.value.daily.length, 7)
@@ -299,14 +308,39 @@ async function get({ days, tz, refresh, headers, remoteAddress, method = 'GET' }
 }
 
 {
+  const { status, payload } = await get({ rawQuery: '?days=3&tz=%ZZ&days=30' })
+  assert.equal(status, 200)
+  assert.equal(payload.value.daily.length, 3)
+  assert.equal(payload.value.timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+}
+
+{
   const { status } = await get({ method: 'POST' })
   assert.equal(status, 405)
 }
 
 {
-  const { status, payload } = await get({ headers: { host: '' } })
+  rejection = 401
+  const { status, payload } = await get()
+  assert.equal(status, 401)
+  assert.equal(payload.error.code, 'UNAUTHORIZED')
+  rejection = undefined
+}
+
+{
+  rejection = 403
+  const { status, payload } = await get()
   assert.equal(status, 403)
   assert.equal(payload.error.code, 'FORBIDDEN')
+  rejection = undefined
+}
+
+{
+  enabled = false
+  const { status, payload } = await get()
+  assert.equal(status, 404)
+  assert.equal(payload.error.code, 'NOT_FOUND')
+  enabled = true
 }
 
 {
@@ -322,14 +356,14 @@ async function get({ days, tz, refresh, headers, remoteAddress, method = 'GET' }
 // --- Appending invalidates the cache through the file signature ---
 {
   const first = await get({ days: 7, tz: 'Asia/Shanghai' })
-  assert.equal(first.payload.value.totals.calls, 2)
+  assert.equal(first.payload.value.totals.calls, 3)
   await writeFile(
     routeFile,
     jsonl([search(new Date().toISOString(), ['Fresh keyword'], { sessionId: 'route-4' })]),
     { flag: 'a' },
   )
   const second = await get({ days: 7, tz: 'Asia/Shanghai' })
-  assert.equal(second.payload.value.totals.calls, 3)
+  assert.equal(second.payload.value.totals.calls, 4)
 }
 
 // A response that already ended is not written to.

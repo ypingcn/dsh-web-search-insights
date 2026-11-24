@@ -29,31 +29,135 @@ const MAX_CALLS = 1000
 const MAX_PENDING_KEYS = 500
 const MAX_TEXT = 64 * 1024
 
+/**
+ * @typedef {object} SourceState
+ * @property {string} key
+ * @property {string} url
+ * @property {string} title
+ * @property {boolean} cited
+ * @property {boolean} [fetched]
+ * @property {string} [publishedAt]
+ * @property {string} [icon]
+ * @property {string} [authority]
+ * @property {number} [rerankScore]
+ */
+
+/**
+ * @typedef {object} FetchState
+ * @property {string} key
+ * @property {string} url
+ * @property {number} [statusCode]
+ */
+
+/**
+ * @typedef {object} TurnState
+ * @property {number} searchCalls
+ * @property {string[]} queries
+ * @property {SourceState[]} sources
+ * @property {number} returned
+ * @property {number} cited
+ * @property {number} local
+ * @property {number} occurrences
+ * @property {FetchState[]} fetches
+ * @property {number} fetchCount
+ * @property {FetchState[]} failedFetches
+ * @property {number} failedFetchCount
+ */
+
+/**
+ * @typedef {object} CallState
+ * @property {string} name
+ * @property {number} turn
+ * @property {string[]} queries
+ * @property {string} url
+ * @property {boolean} done
+ */
+
+/**
+ * @typedef {object} PendingState
+ * @property {number} turn
+ * @property {string[]} keys
+ */
+
+/**
+ * @typedef {object} SessionState
+ * @property {number} searches
+ * @property {number} returned
+ * @property {number} cited
+ * @property {number} occurrences
+ * @property {number} fetched
+ * @property {number} fetchFailed
+ */
+
+/**
+ * @typedef {object} ProjectionState
+ * @property {1} v
+ * @property {number} inherited
+ * @property {Record<string, CallState>} calls
+ * @property {PendingState | null} pending
+ * @property {Record<string, TurnState>} turns
+ * @property {string[]} pool
+ * @property {string[]} citedKeys
+ * @property {string[]} fetchedKeys
+ * @property {string[]} failedFetchKeys
+ * @property {SessionState} session
+ */
+
+/**
+ * @typedef {object} WireTurn
+ * @property {number} searchCalls
+ * @property {number} returned
+ * @property {number} cited
+ * @property {number} local
+ * @property {number} occurrences
+ * @property {string[]} queries
+ * @property {number} fetchCount
+ * @property {Array<{ url: string, statusCode?: number }>} fetches
+ * @property {number} failedFetchCount
+ * @property {Array<{ url: string }>} failedFetches
+ * @property {number} sourceCount
+ * @property {Array<{
+ *   url: string,
+ *   title: string,
+ *   cited: boolean,
+ *   fetched?: true,
+ *   icon?: string,
+ *   authority?: string,
+ *   rerankScore?: number,
+ * }>} sources
+ * @property {true} [sourcesTruncated]
+ */
+
+/**
+ * @typedef {object} WireState
+ * @property {1} v
+ * @property {SessionState} session
+ * @property {Record<string, WireTurn>} turns
+ * @property {number} [latestTurn]
+ */
+
 /** Runtime validator used by the projection registry (`schema.parse`). */
 const objectSchema = {
+  /**
+   * @param {unknown} value - state or wire envelope.
+   * @returns {ProjectionState | WireState} validated envelope.
+   */
   parse(value) {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       throw new TypeError('web-search insights: expected a plain object')
     }
-    if (value.v !== WIRE_VERSION) {
-      throw new TypeError(`web-search insights: unsupported version ${String(value.v)}`)
+    const record = /** @type {Record<string, unknown>} */ (value)
+    if (record.v !== WIRE_VERSION) {
+      throw new TypeError(`web-search insights: unsupported version ${String(record.v)}`)
     }
-    return value
+    return /** @type {ProjectionState | WireState} */ (record)
   },
 }
 
 /**
  * One turn's counters and source list.
  *
- * @returns {{
- *   searchCalls: number,
- *   queries: string[],
- *   sources: Array<{ key: string, url: string, title: string, cited: boolean }>,
- *   returned: number,
- *   cited: number,
- *   local: number,
- *   occurrences: number,
- * }}
+ * @returns {TurnState} empty internal turn.
  */
 function emptyTurn() {
   return {
@@ -79,11 +183,15 @@ function emptyTurn() {
  */
 function assistantText(message) {
   if (message === null || typeof message !== 'object') return ''
-  const blocks = Array.isArray(message.content) ? message.content : []
+  const record = /** @type {Record<string, unknown>} */ (message)
+  const blocks = /** @type {unknown[]} */ (Array.isArray(record.content) ? record.content : [])
   let text = ''
   for (const block of blocks) {
-    if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
-      text += block.text
+    if (block !== null && typeof block === 'object') {
+      const content = /** @type {Record<string, unknown>} */ (block)
+      if (content.type === 'text' && typeof content.text === 'string') {
+        text += content.text
+      }
     }
     if (text.length >= MAX_TEXT) break
   }
@@ -99,9 +207,15 @@ function assistantText(message) {
 function parseQueries(raw) {
   if (typeof raw !== 'string' || raw === '') return []
   try {
-    const args = JSON.parse(raw)
-    if (args === null || typeof args !== 'object' || !Array.isArray(args.queries)) return []
-    return args.queries.filter((query) => typeof query === 'string' && query.trim() !== '')
+    const args = /** @type {unknown} */ (JSON.parse(raw))
+    if (args === null || typeof args !== 'object') return []
+    const record = /** @type {Record<string, unknown>} */ (args)
+    if (!Array.isArray(record.queries)) return []
+    const queries = /** @type {unknown[]} */ (record.queries)
+    return queries.filter(
+      /** @param {unknown} query @returns {query is string} */
+      (query) => typeof query === 'string' && query.trim() !== '',
+    )
   } catch {
     return []
   }
@@ -116,8 +230,10 @@ function parseQueries(raw) {
 function parseFetchUrl(raw) {
   if (typeof raw !== 'string' || raw === '') return ''
   try {
-    const args = JSON.parse(raw)
-    return typeof args?.url === 'string' ? normalizeUrl(args.url) : ''
+    const args = /** @type {unknown} */ (JSON.parse(raw))
+    if (args === null || typeof args !== 'object') return ''
+    const record = /** @type {Record<string, unknown>} */ (args)
+    return typeof record.url === 'string' ? normalizeUrl(record.url) : ''
   } catch {
     return ''
   }
@@ -140,23 +256,43 @@ function mergeQueries(existing, added) {
 }
 
 /**
+ * Keep the newest committed turns without mutating the supplied map.
+ *
+ * @param {Record<string, TurnState>} turns - internal turns.
+ * @returns {Record<string, TurnState>} retained turns.
+ */
+function pruneTurns(turns) {
+  const turnKeys = Object.keys(turns).sort((left, right) => Number(right) - Number(left))
+  if (turnKeys.length <= MAX_TURNS) return turns
+  const pruned = { ...turns }
+  for (const stale of turnKeys.slice(MAX_TURNS)) delete pruned[stale]
+  return pruned
+}
+
+/**
  * Commit the turn's pending final-answer URLs against the session pool.
  *
- * @param {any} state - projection state.
+ * @param {ProjectionState} state - projection state.
  * @param {number} turn - turn number.
- * @returns {any} next state.
+ * @returns {ProjectionState} next state.
  */
 function commitTurn(state, turn) {
   const pending = state.pending
-  if (pending === null || pending.turn !== turn) return state
+  if (pending === null) {
+    const turns = pruneTurns(state.turns)
+    return turns === state.turns ? state : { ...state, turns }
+  }
+  if (pending.turn !== turn) return state
 
   const pool = new Set(state.pool)
   const current = state.turns[String(turn)] ?? emptyTurn()
   const localSources = new Set(current.sources.map((source) => source.key))
+  /** @type {Map<string, number>} */
   const counts = new Map()
   for (const key of pending.keys) counts.set(key, (counts.get(key) ?? 0) + 1)
 
   const citedKeys = new Set(state.citedKeys)
+  /** @type {Set<string>} */
   const citedNow = new Set()
   let cited = 0
   let local = 0
@@ -176,21 +312,18 @@ function commitTurn(state, turn) {
   // turn already created its row when the fetch result arrived, so it must not
   // be removed by this shortcut: the client renders its entry from that row.
   if (current.searchCalls === 0 && cited === 0) {
-    return { ...state, pending: null }
+    return { ...state, pending: null, turns: pruneTurns(state.turns) }
   }
 
   const sources = current.sources.map((source) =>
     citedNow.has(source.key) ? { ...source, cited: true } : source,
   )
-  const turns = {
-    ...state.turns,
-    [String(turn)]: { ...current, cited, local, occurrences, sources },
-  }
-
   // Keep only the newest turns in the state; older rows fall out of the UI but
   // session totals remain complete.
-  const turnKeys = Object.keys(turns).sort((left, right) => Number(right) - Number(left))
-  for (const stale of turnKeys.slice(MAX_TURNS)) delete turns[stale]
+  const turns = pruneTurns({
+    ...state.turns,
+    [String(turn)]: { ...current, cited, local, occurrences, sources },
+  })
 
   return {
     ...state,
@@ -208,19 +341,21 @@ function commitTurn(state, turn) {
 /**
  * Fold one committed session event.
  *
- * @param {any} state - previous state.
- * @param {any} event - committed session event.
- * @returns {any} next state (same reference when unrelated).
+ * @param {ProjectionState} state - previous state.
+ * @param {any} event - committed durable host event.
+ * @returns {ProjectionState} next state (same reference when unrelated).
  */
 function apply(state, event) {
   if (event === null || typeof event !== 'object') return state
   if (typeof event.seq === 'number' && event.seq < state.inherited) return state
+  /** @type {any} */
   const data = event.data
   if (data === null || typeof data !== 'object') return state
 
   switch (event.type) {
     case 'tool/call': {
       if (typeof data.callId !== 'string' || typeof data.name !== 'string') return state
+      /** @type {Record<string, CallState>} */
       const calls = {
         ...state.calls,
         [data.callId]: {
@@ -431,7 +566,7 @@ function apply(state, event) {
  *
  * @param {unknown} _header - session header (unused).
  * @param {number} inheritedEventCount - fork-inherited prefix length.
- * @returns {any} initial state.
+ * @returns {ProjectionState} initial state.
  */
 function init(_header, inheritedEventCount) {
   return {
@@ -448,23 +583,24 @@ function init(_header, inheritedEventCount) {
   }
 }
 
-/** Cache one wire value per state reference (stable for consumers). */
+/** @type {WeakMap<ProjectionState, WireState>} Cache one wire value per state reference. */
 const viewCache = new WeakMap()
-/** Cache one wire value per turn state: only the changed turn is rebuilt. */
+/** @type {WeakMap<TurnState, WireTurn>} Cache one wire value per changed turn state. */
 const turnViewCache = new WeakMap()
-/** Cache the descending turn order per `turns` object. */
+/** @type {WeakMap<Record<string, TurnState>, string[]>} Cache descending turn order. */
 const turnKeysCache = new WeakMap()
 
 /**
  * Project one turn into its wire shape.
  *
- * @param {any} turn - internal turn state.
- * @returns {any} wire turn.
+ * @param {TurnState} turn - internal turn state.
+ * @returns {WireTurn} wire turn.
  */
 function turnView(turn) {
   const cached = turnViewCache.get(turn)
   if (cached !== undefined) return cached
 
+  /** @type {WireTurn} */
   const value = {
     searchCalls: turn.searchCalls,
     returned: turn.returned,
@@ -495,7 +631,12 @@ function turnView(turn) {
   return value
 }
 
-/** Newest turn first, cached while the `turns` object is unchanged. */
+/**
+ * Newest turn first, cached while the `turns` object is unchanged.
+ *
+ * @param {Record<string, TurnState>} turns - internal turns.
+ * @returns {string[]} descending turn keys.
+ */
 function sortedTurnKeys(turns) {
   const cached = turnKeysCache.get(turns)
   if (cached !== undefined) return cached
@@ -507,19 +648,21 @@ function sortedTurnKeys(turns) {
 /**
  * Project internal state to the client-visible whole value.
  *
- * @param {any} state - projection state.
- * @returns {any} wire value.
+ * @param {ProjectionState} state - projection state.
+ * @returns {WireState} wire value.
  */
 function view(state) {
   const cached = viewCache.get(state)
   if (cached !== undefined) return cached
 
   const turnKeys = sortedTurnKeys(state.turns)
+  /** @type {Record<string, WireTurn>} */
   const turns = {}
   for (const key of turnKeys) {
     turns[key] = turnView(state.turns[key])
   }
 
+  /** @type {WireState} */
   const value = {
     v: WIRE_VERSION,
     session: {
