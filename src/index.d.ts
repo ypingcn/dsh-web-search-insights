@@ -180,6 +180,44 @@ export interface SearchStatsKeyword {
   count: number
 }
 
+/** HTTP status bucket in the fetch statistics. */
+export interface SearchStatsFetchStatus {
+  status: string
+  count: number
+}
+
+/** Source host bucket in the fetch statistics. */
+export interface SearchStatsFetchHost {
+  host: string
+  count: number
+}
+
+/** Fetch error-code bucket in the fetch statistics. */
+export interface SearchStatsFetchError {
+  code: string
+  count: number
+}
+
+/**
+ * Aggregated `web_fetch` usage. Kept separate from the search totals so the
+ * existing "search count" meaning never changes.
+ */
+export interface SearchStatsFetch {
+  calls: number
+  failedCalls: number
+  succeededCalls: number
+  failedRate: number
+  truncatedCalls: number
+  distinctHosts: number
+  statuses: SearchStatsFetchStatus[]
+  hosts: SearchStatsFetchHost[]
+  errors: SearchStatsFetchError[]
+  coverage: {
+    matchedRecords: number
+    earliestDay?: string
+  }
+}
+
 /** Aggregated search usage returned by the stats route. */
 export interface SearchStats {
   timeZone: string
@@ -204,6 +242,7 @@ export interface SearchStats {
     queries: { total: number; distinct: number; overflow: number; items: SearchStatsKeyword[] }
     terms: { total: number; distinct: number; overflow: number; items: SearchStatsKeyword[] }
   }
+  fetch: SearchStatsFetch
 }
 
 export declare const STATS_PATH: '/api/dsh-web-search-insights/stats'

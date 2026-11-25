@@ -8,6 +8,10 @@
  * - keyword distributions: whole queries (default) and simple whitespace /
  *   punctuation terms, each as a top-N ranking.
  *
+ * `web_fetch` records are folded into a separate counter block (outcomes, HTTP
+ * statuses, hosts, error codes) so fetch metrics never change the search
+ * totals.
+ *
  * The aggregation runs on the host so the browser never downloads the whole
  * log. Results are cached briefly and invalidated by the file list's
  * size/mtime signature, so a fresh append shows up without a manual cache
@@ -21,6 +25,7 @@ import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { getErrorCode, getRouteRejection } from './quick-search.js'
 import { ROTATION_SUFFIX } from './writer.js'
+import { hostOfUrl } from './url-utils.js'
 
 /** Exact route path used by the browser half. */
 export const STATS_PATH = '/api/dsh-web-search-insights/stats'
@@ -36,6 +41,12 @@ export const STATS_MAX_KEYWORDS = 50_000
 
 /** Keywords returned per mode. */
 export const STATS_TOP_KEYWORDS = 50
+
+/** Fetch hosts returned in the ranking. */
+export const STATS_TOP_HOSTS = 20
+
+/** Fetch error codes returned in the ranking. */
+export const STATS_TOP_ERRORS = 10
 
 /** Result cache lifetime; a manual refresh bypasses it. */
 const CACHE_TTL_MS = 60_000
@@ -91,8 +102,16 @@ const CACHE_MAX_ENTRIES = 8
  * @property {number} queryOccurrences
  * @property {number} termTotal
  * @property {string | undefined} earliestTs
+ * @property {string | undefined} fetchEarliestTs
  * @property {number} matched
  * @property {number} unreadable
+ * @property {number} fetchCalls
+ * @property {number} fetchFailed
+ * @property {number} fetchTruncated
+ * @property {number} fetchMatched
+ * @property {Map<string, number>} fetchStatuses
+ * @property {Map<string, number>} fetchHosts
+ * @property {Map<string, number>} fetchErrors
  */
 
 /** Fully normalized input to the wire-payload shaper. */
@@ -109,6 +128,7 @@ const CACHE_MAX_ENTRIES = 8
  * @property {number} unreadable
  * @property {number} fileCount
  * @property {string | undefined} earliestTs
+ * @property {string | undefined} fetchEarliestTs
  * @property {(date: Date) => string} dayOf
  * @property {Map<string, KeywordEntry>} queryMap
  * @property {number} queryTotal
@@ -116,6 +136,13 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, KeywordEntry>} termMap
  * @property {number} termTotal
  * @property {KeywordState} termState
+ * @property {number} fetchCalls
+ * @property {number} fetchFailed
+ * @property {number} fetchTruncated
+ * @property {number} fetchMatched
+ * @property {Map<string, number>} fetchStatuses
+ * @property {Map<string, number>} fetchHosts
+ * @property {Map<string, number>} fetchErrors
  */
 
 /** One top-N keyword distribution. */
@@ -143,6 +170,18 @@ const CACHE_MAX_ENTRIES = 8
  * @property {{ calls: number, queries: number, sessions: number, failedCalls: number, sources: number }} totals
  * @property {DayResult[]} daily
  * @property {{ queries: KeywordRanking, terms: KeywordRanking }} keywords
+ * @property {{
+ *   calls: number,
+ *   failedCalls: number,
+ *   succeededCalls: number,
+ *   failedRate: number,
+ *   truncatedCalls: number,
+ *   distinctHosts: number,
+ *   statuses: Array<{ status: string, count: number }>,
+ *   hosts: Array<{ host: string, count: number }>,
+ *   errors: Array<{ code: string, count: number }>,
+ *   coverage: { matchedRecords: number, earliestDay?: string },
+ * }} fetch
  */
 
 /** Date fields used for the `YYYY-MM-DD` day key. */
@@ -247,7 +286,7 @@ function pad2(value) {
  * @param {string} timeZone
  * @returns {(date: Date) => string}
  */
-function dayFormatter(timeZone) {
+export function dayFormatter(timeZone) {
   const formatter = new Intl.DateTimeFormat('en-CA', { ...DAY_OPTIONS, timeZone })
   return (/** @type {Date} */ date) => {
     let year = ''
@@ -417,7 +456,47 @@ function rankKeywords(map, total, overflow, top) {
 }
 
 /**
- * Read one JSONL file and fold its in-window `web_search` records.
+ * Fold one in-window `web_fetch` record into the fetch counters. Fetch
+ * metrics stay separate from search calls so the existing "search count"
+ * meaning never changes.
+ *
+ * @param {Record<string, any>} record
+ * @param {ScanState} state
+ */
+function foldFetch(record, state) {
+  state.fetchMatched += 1
+  const ts = typeof record.ts === 'string' ? record.ts : ''
+  if (ts !== '' && (state.fetchEarliestTs === undefined || ts < state.fetchEarliestTs)) {
+    state.fetchEarliestTs = ts
+  }
+  state.fetchCalls += 1
+  if (record.ok === false) state.fetchFailed += 1
+  if (record.truncated === true) state.fetchTruncated += 1
+
+  const status = Number.isFinite(record.statusCode)
+    ? String(record.statusCode)
+    : record.ok === false
+      ? 'error'
+      : 'unknown'
+  state.fetchStatuses.set(status, (state.fetchStatuses.get(status) ?? 0) + 1)
+
+  const host = typeof record.url === 'string' ? hostOfUrl(record.url) : ''
+  if (host !== '') state.fetchHosts.set(host, (state.fetchHosts.get(host) ?? 0) + 1)
+
+  if (record.ok === false) {
+    const code =
+      typeof record.error?.code === 'string' && record.error.code !== ''
+        ? record.error.code
+        : typeof record.error?.name === 'string' && record.error.name !== ''
+          ? record.error.name
+          : 'unknown'
+    state.fetchErrors.set(code, (state.fetchErrors.get(code) ?? 0) + 1)
+  }
+}
+
+/**
+ * Read one JSONL file and fold its in-window `web_search` and `web_fetch`
+ * records.
  * @param {string} file
  * @param {ScanState} state
  */
@@ -442,7 +521,8 @@ async function scanFile(file, state) {
       } catch {
         continue
       }
-      if (record === null || typeof record !== 'object' || record.tool !== 'web_search') continue
+      if (record === null || typeof record !== 'object') continue
+      if (record.tool !== 'web_search' && record.tool !== 'web_fetch') continue
       const ts = typeof record.ts === 'string' ? record.ts : ''
       if (ts === '') continue
       const date = new Date(ts)
@@ -451,6 +531,10 @@ async function scanFile(file, state) {
 
       const day = state.dayOf(date)
       if (!state.daySet.has(day)) continue
+      if (record.tool === 'web_fetch') {
+        foldFetch(record, state)
+        continue
+      }
       state.matched += 1
       const bucket = state.buckets.get(day)
       if (bucket === undefined) continue
@@ -542,8 +626,16 @@ export async function aggregateLogs(files, options = {}) {
     queryOccurrences: 0,
     termTotal: 0,
     earliestTs: undefined,
+    fetchEarliestTs: undefined,
     matched: 0,
     unreadable: 0,
+    fetchCalls: 0,
+    fetchFailed: 0,
+    fetchTruncated: 0,
+    fetchMatched: 0,
+    fetchStatuses: new Map(),
+    fetchHosts: new Map(),
+    fetchErrors: new Map(),
   }
 
   for (const file of files) await scanFile(file, state)
@@ -572,6 +664,7 @@ export async function aggregateLogs(files, options = {}) {
     unreadable: state.unreadable,
     fileCount: files.length,
     earliestTs: state.earliestTs,
+    fetchEarliestTs: state.fetchEarliestTs,
     dayOf,
     queryMap: state.queryMap,
     queryTotal: state.queryOccurrences,
@@ -579,7 +672,31 @@ export async function aggregateLogs(files, options = {}) {
     termMap,
     termTotal: state.termTotal,
     termState,
+    fetchCalls: state.fetchCalls,
+    fetchFailed: state.fetchFailed,
+    fetchTruncated: state.fetchTruncated,
+    fetchMatched: state.fetchMatched,
+    fetchStatuses: state.fetchStatuses,
+    fetchHosts: state.fetchHosts,
+    fetchErrors: state.fetchErrors,
   })
+}
+
+/** Rank map entries by descending count, then ascending key. */
+/**
+ * @param {Map<string, number>} map
+ * @param {number} limit
+ * @returns {Array<[string, number]>}
+ */
+function rankCounts(map, limit) {
+  return [...map.entries()]
+    .sort(([leftKey, leftCount], [rightKey, rightCount]) => {
+      return (
+        rightCount - leftCount ||
+        (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0)
+      )
+    })
+    .slice(0, limit)
 }
 
 /** @param {AggregateInput} result @returns {AggregateResult} */
@@ -621,6 +738,31 @@ function shapeResult(result) {
       ),
       terms: rankKeywords(result.termMap, result.termTotal, result.termState.overflow, STATS_TOP_KEYWORDS),
     },
+    fetch: {
+      calls: result.fetchCalls,
+      failedCalls: result.fetchFailed,
+      succeededCalls: result.fetchCalls - result.fetchFailed,
+      failedRate: result.fetchCalls === 0 ? 0 : result.fetchFailed / result.fetchCalls,
+      truncatedCalls: result.fetchTruncated,
+      distinctHosts: result.fetchHosts.size,
+      statuses: rankCounts(result.fetchStatuses, Number.MAX_SAFE_INTEGER).map(
+        ([status, count]) => ({ status, count }),
+      ),
+      hosts: rankCounts(result.fetchHosts, STATS_TOP_HOSTS).map(([host, count]) => ({
+        host,
+        count,
+      })),
+      errors: rankCounts(result.fetchErrors, STATS_TOP_ERRORS).map(([code, count]) => ({
+        code,
+        count,
+      })),
+      coverage: {
+        matchedRecords: result.fetchMatched,
+        ...(result.fetchEarliestTs !== undefined
+          ? { earliestDay: result.dayOf(new Date(result.fetchEarliestTs)) }
+          : {}),
+      },
+    },
   }
 }
 
@@ -646,16 +788,23 @@ function isClosed(response) {
  * @param {import('node:http').ServerResponse} response
  * @param {number} status
  * @param {unknown} payload
+ * @param {Record<string, string>} [extraHeaders]
  */
-function sendJson(response, status, payload) {
+function sendJson(response, status, payload, extraHeaders = {}) {
   if (isClosed(response)) return
   const body = JSON.stringify(payload)
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(body),
+    ...extraHeaders,
   })
   response.end(body)
+}
+
+/** @returns {string} filename-safe UTC stamp. */
+function exportStamp() {
+  return new Date().toISOString().replace(/[:.]/gu, '-')
 }
 
 /** @param {string[]} files @returns {Promise<string>} */
@@ -717,6 +866,14 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     const days = clampDays(paramOf(request, 'days') || undefined)
     const timeZone = resolveTimeZone(paramOf(request, 'tz'))
     const refresh = paramOf(request, 'refresh') === '1'
+    const format = paramOf(request, 'format').trim()
+    if (format !== '' && format !== 'json') {
+      sendJson(response, 400, {
+        ok: false,
+        error: { code: 'INVALID_FORMAT', message: 'format must be json' },
+      })
+      return
+    }
     const files = await listLogFiles(getFile())
     const signature = await signatureOf(files)
     const key = `${days}|${timeZone}|${signature}`
@@ -727,6 +884,15 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     } else {
       value = await aggregateLogs(files, { days, timeZone })
       remember(key, value)
+    }
+    if (format === 'json') {
+      // A snapshot is the bare statistics value, not the route envelope, so
+      // it can be archived and compared directly.
+      sendJson(response, 200, value, {
+        'content-disposition': `attachment; filename="web-search-stats-${exportStamp()}.json"`,
+        'x-content-type-options': 'nosniff',
+      })
+      return
     }
     sendJson(response, 200, { ok: true, value })
   } catch (error) {

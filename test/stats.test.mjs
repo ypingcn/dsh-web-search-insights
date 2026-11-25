@@ -190,6 +190,109 @@ assert.equal(capped.keywords.queries.items.length, 1)
   assert.equal(empty.keywords.terms.total, 0)
 }
 
+// --- The existing search totals never absorb fetch calls ---
+assert.equal(shanghai.fetch.calls, 1, 'the fixture also contains one web_fetch record')
+assert.equal(shanghai.fetch.failedCalls, 0)
+assert.equal(shanghai.fetch.statuses.length, 1)
+assert.equal(shanghai.fetch.statuses[0].status, 'unknown')
+assert.equal(shanghai.totals.calls, 4, 'search calls stay search-only')
+
+// --- web_fetch metrics: outcomes, statuses, hosts, and error codes ---
+const fetchFile = join(tmpDir, 'fetch.jsonl')
+await writeFile(
+  fetchFile,
+  jsonl([
+    {
+      v: 1,
+      ts: '2026-01-01T15:00:00.000Z',
+      tool: 'web_fetch',
+      callId: 'fetch-1',
+      url: 'https://www.Example.com/a',
+      ok: true,
+      statusCode: 200,
+      sessionId: 'f1',
+    },
+    {
+      v: 1,
+      ts: '2026-01-01T16:00:00.000Z',
+      tool: 'web_fetch',
+      callId: 'fetch-2',
+      url: 'https://docs.example.com/b',
+      ok: true,
+      statusCode: 404,
+      truncated: true,
+    },
+    {
+      v: 1,
+      ts: '2026-01-02T01:00:00.000Z',
+      tool: 'web_fetch',
+      callId: 'fetch-3',
+      url: 'https://other.test/c',
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'timed out' },
+    },
+    {
+      v: 1,
+      ts: '2026-01-02T02:00:00.000Z',
+      tool: 'web_fetch',
+      callId: 'fetch-4',
+      url: 'https://other.test/d',
+      ok: false,
+      error: { name: 'FetchError', message: 'socket closed' },
+    },
+    search('2026-01-02T03:00:00.000Z', ['still a search'], { sourceCount: 1 }),
+    search('2025-12-31T12:00:00.000Z', ['earlier than any fetch'], { sourceCount: 0 }),
+  ]),
+)
+const fetchStats = await aggregateLogs([fetchFile], {
+  days: 7,
+  timeZone: 'Asia/Shanghai',
+  now,
+})
+assert.equal(fetchStats.fetch.calls, 4)
+assert.equal(fetchStats.fetch.failedCalls, 2)
+assert.equal(fetchStats.fetch.succeededCalls, 2)
+assert.equal(fetchStats.fetch.failedRate, 0.5)
+assert.equal(fetchStats.fetch.truncatedCalls, 1)
+assert.equal(fetchStats.fetch.distinctHosts, 3)
+assert.equal(fetchStats.fetch.coverage.matchedRecords, 4)
+assert.equal(
+  fetchStats.fetch.coverage.earliestDay,
+  '2026-01-01',
+  'fetch coverage ignores older search records',
+)
+assert.equal(fetchStats.totals.calls, 2, 'fetch records do not inflate search totals')
+assert.deepEqual(
+  Object.fromEntries(fetchStats.fetch.statuses.map((entry) => [entry.status, entry.count])),
+  { error: 2, '200': 1, '404': 1 },
+)
+assert.deepEqual(
+  Object.fromEntries(fetchStats.fetch.hosts.map((entry) => [entry.host, entry.count])),
+  { 'example.com': 1, 'docs.example.com': 1, 'other.test': 2 },
+)
+assert.deepEqual(
+  Object.fromEntries(fetchStats.fetch.errors.map((entry) => [entry.code, entry.count])),
+  { TIMEOUT: 1, FetchError: 1 },
+)
+assert.equal(fetchStats.fetch.statuses[0].status, 'error', 'the most frequent bucket ranks first')
+
+// A window with no fetch records still exposes a stable empty shape.
+{
+  const empty = await aggregateLogs([], { days: 3, timeZone: 'UTC', now })
+  assert.deepEqual(empty.fetch, {
+    calls: 0,
+    failedCalls: 0,
+    succeededCalls: 0,
+    failedRate: 0,
+    truncatedCalls: 0,
+    distinctHosts: 0,
+    statuses: [],
+    hosts: [],
+    errors: [],
+    coverage: { matchedRecords: 0 },
+  })
+}
+
 // --- Helpers ---
 assert.deepEqual(splitTerms('The Quick, brown-fox 中文 查询 a'), ['quick', 'brown', 'fox', '中文', '查询'])
 assert.deepEqual(splitTerms('  '), [])
@@ -279,6 +382,7 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   await route.handler(request, response)
   return {
     status: response.status,
+    headers: response.headers,
     payload: response.payload === '' ? null : JSON.parse(response.payload),
   }
 }
@@ -312,6 +416,23 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(status, 200)
   assert.equal(payload.value.daily.length, 3)
   assert.equal(payload.value.timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+}
+
+// --- Snapshot export ---
+{
+  const { status, headers, payload } = await get({ rawQuery: '?days=7&format=json' })
+  assert.equal(status, 200)
+  assert.match(headers['content-type'], /^application\/json/)
+  assert.match(headers['content-disposition'], /^attachment; filename="web-search-stats-.*\.json"$/)
+  assert.equal(payload.ok, undefined, 'a snapshot is the bare value, not the route envelope')
+  assert.equal(typeof payload.totals.calls, 'number')
+  assert.equal(typeof payload.fetch.failedRate, 'number')
+  assert.equal(payload.daily.length, 7)
+}
+{
+  const { status, payload } = await get({ rawQuery: '?format=csv' })
+  assert.equal(status, 400)
+  assert.equal(payload.error.code, 'INVALID_FORMAT')
 }
 
 {
