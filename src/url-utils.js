@@ -86,6 +86,28 @@ export function normalizeUrl(raw) {
 }
 
 /**
+ * Extract the normalized host of a URL: lowercase, without `www.`.
+ *
+ * Returns `''` for non-http(s) or invalid input so callers can filter without
+ * throwing on log records written by older versions.
+ *
+ * @param {unknown} raw - URL from a provider, a fetch call, or a user filter.
+ * @returns {string} normalized hostname, or `''` when unusable.
+ */
+export function hostOfUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return ''
+  let url
+  try {
+    url = new URL(trimWrapped(raw))
+  } catch {
+    return ''
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+  const host = url.hostname.toLowerCase()
+  return host.startsWith('www.') ? host.slice(4) : host
+}
+
+/**
  * A display-safe version of a URL: the original minus a fragment.
  *
  * @param {string} raw - original URL.

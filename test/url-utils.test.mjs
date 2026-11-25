@@ -5,7 +5,13 @@
  */
 import assert from 'node:assert/strict'
 import { buildRecord } from '../src/record.js'
-import { extractUrls, normalizeSources, normalizeUrl, readSources } from '../src/url-utils.js'
+import {
+  extractUrls,
+  hostOfUrl,
+  normalizeSources,
+  normalizeUrl,
+  readSources,
+} from '../src/url-utils.js'
 
 // Fragment and tracking parameters must not change the identity.
 assert.equal(
@@ -19,6 +25,14 @@ assert.equal(normalizeUrl('http://example.com:443/a'), 'http://example.com:443/a
 assert.equal(normalizeUrl('https://example.com:80/a'), 'https://example.com:80/a')
 assert.equal(normalizeUrl('ftp://example.com/a'), '')
 assert.equal(normalizeUrl('not a url'), '')
+
+// Host extraction is lowercase, drops `www.`, and rejects non-HTTP(S) input.
+assert.equal(hostOfUrl('https://www.Example.com/a?b=1'), 'example.com')
+assert.equal(hostOfUrl('http://docs.example.com:8080/x'), 'docs.example.com')
+assert.equal(hostOfUrl('ftp://example.com/a'), '')
+assert.equal(hostOfUrl('not a url'), '')
+assert.equal(hostOfUrl(''), '')
+assert.equal(hostOfUrl(undefined), '')
 
 // Markdown, autolinks, and bare URLs all count; code blocks do not.
 const text = [

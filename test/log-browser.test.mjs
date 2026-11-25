@@ -53,9 +53,12 @@ const tmpDir = join(tmpdir(), `dsh-log-browser-${process.pid}`)
 const logFile = join(tmpDir, 'audit.jsonl')
 
 /** One trusted GET against the route. Returns the parsed payload. */
-async function get({ q, offset, limit, headers, remoteAddress, method = 'GET', url } = {}) {
+async function get({ q, tool, status, from, to, host, tz, offset, limit, headers, remoteAddress, method = 'GET', url } = {}) {
   const params = new URLSearchParams()
-  if (q !== undefined) params.set('q', q)
+  const filters = { q, tool, status, from, to, host, tz }
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params.set(key, String(value))
+  }
   if (offset !== undefined) params.set('offset', String(offset))
   if (limit !== undefined) params.set('limit', String(limit))
   const query = params.toString()
@@ -257,6 +260,128 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   const { payload } = await get({ limit: 9999 })
   assert.equal(payload.value.limit, 500)
 }
+
+// An offset past the newest match returns an empty page instead of one record.
+{
+  const past = await get({ offset: 99 })
+  assert.equal(past.payload.value.total, 3)
+  assert.deepEqual(past.payload.value.records, [])
+  assert.equal(past.payload.value.hasMore, false)
+  const zero = await get({ limit: 0 })
+  assert.deepEqual(zero.payload.value.records, [])
+}
+
+// --- Multi-dimensional filters ---
+// Tool type.
+{
+  const search = await get({ tool: 'web_search' })
+  assert.deepEqual(search.payload.value.records.map((record) => record.callId), ['c3', 'c1'])
+  assert.equal(search.payload.value.filters.tool, 'web_search')
+  const fetch = await get({ tool: 'web_fetch' })
+  assert.deepEqual(fetch.payload.value.records.map((record) => record.callId), ['c2'])
+  const unsupported = await get({ tool: 'web_cache' })
+  assert.equal(unsupported.payload.value.total, 3, 'an unsupported tool is ignored')
+}
+
+// Outcome.
+{
+  const failed = await get({ status: 'failed' })
+  assert.deepEqual(failed.payload.value.records.map((record) => record.callId), ['c3'])
+  const ok = await get({ status: 'ok' })
+  assert.deepEqual(ok.payload.value.records.map((record) => record.callId), ['c2', 'c1'])
+  assert.equal(ok.payload.value.filters.status, 'ok')
+}
+
+// Source domain matches both returned sources and fetched URLs.
+{
+  const react = await get({ host: 'react.dev' })
+  assert.deepEqual(react.payload.value.records.map((record) => record.callId), ['c2', 'c1'])
+  const www = await get({ host: 'www.react.dev' })
+  assert.equal(www.payload.value.total, 2, 'www. is normalized away')
+  const pasted = await get({ host: 'https://example.com/old' })
+  assert.deepEqual(pasted.payload.value.records.map((record) => record.callId), ['c1'])
+  const none = await get({ host: 'missing.test' })
+  assert.equal(none.payload.value.total, 0)
+}
+
+// A parent domain also matches its subdomains, but only on a dot boundary.
+{
+  const subdomainFile = join(tmpDir, 'subdomains.jsonl')
+  await writeFile(
+    subdomainFile,
+    jsonl([
+      {
+        v: 1,
+        ts: '2026-01-01T00:00:00.000Z',
+        tool: 'web_fetch',
+        callId: 'sub',
+        url: 'https://docs.example.com/a',
+        ok: true,
+      },
+      {
+        v: 1,
+        ts: '2026-01-01T00:00:01.000Z',
+        tool: 'web_fetch',
+        callId: 'lookalike',
+        url: 'https://notexample.com/b',
+        ok: true,
+      },
+    ]),
+  )
+  installLogBrowserRoute(fakeCtx, () => subdomainFile)
+  const { payload } = await get({ host: 'example.com' })
+  assert.deepEqual(payload.value.records.map((record) => record.callId), ['sub'])
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
+// Date ranges are inclusive calendar days in the requested zone.
+{
+  const tzFile = join(tmpDir, 'timezone.jsonl')
+  await writeFile(
+    tzFile,
+    jsonl([
+      {
+        v: 1,
+        ts: '2026-01-01T15:59:59.000Z',
+        tool: 'web_search',
+        callId: 'jan1-sh',
+        queries: ['early'],
+        ok: true,
+      },
+      {
+        v: 1,
+        ts: '2026-01-01T16:00:00.000Z',
+        tool: 'web_search',
+        callId: 'jan2-sh',
+        queries: ['late'],
+        ok: true,
+      },
+    ]),
+  )
+  installLogBrowserRoute(fakeCtx, () => tzFile)
+  const shanghaiJan1 = await get({ from: '2026-01-01', to: '2026-01-01', tz: 'Asia/Shanghai' })
+  assert.deepEqual(shanghaiJan1.payload.value.records.map((record) => record.callId), ['jan1-sh'])
+  const shanghaiJan2 = await get({ from: '2026-01-02', tz: 'Asia/Shanghai' })
+  assert.deepEqual(shanghaiJan2.payload.value.records.map((record) => record.callId), ['jan2-sh'])
+  const utcJan1 = await get({ from: '2026-01-01', to: '2026-01-01', tz: 'UTC' })
+  assert.deepEqual(utcJan1.payload.value.records.map((record) => record.callId), ['jan2-sh', 'jan1-sh'])
+  const reversed = await get({ from: '2026-01-02', to: '2026-01-01', tz: 'Asia/Shanghai' })
+  assert.equal(reversed.payload.value.total, 2, 'a reversed range is normalized')
+  const invalid = await get({ from: '2026-02-31', tz: 'UTC' })
+  assert.equal(invalid.payload.value.total, 2, 'an impossible calendar day is ignored')
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
+// Filters combine with the keyword filter and pagination.
+{
+  const combined = await get({ q: 'react', tool: 'web_search', status: 'ok', host: 'react.dev' })
+  assert.deepEqual(combined.payload.value.records.map((record) => record.callId), ['c1'])
+  const paged = await get({ tool: 'web_search', offset: 0, limit: 1 })
+  assert.deepEqual(paged.payload.value.records.map((record) => record.callId), ['c3'])
+  assert.equal(paged.payload.value.hasMore, true)
+}
+
+installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
 
 // The host connection service rejects unauthenticated requests.
 {
