@@ -29,8 +29,33 @@ const MAX_LIMIT = 500
 const FILTER_TOOLS = new Set(['web_search', 'web_fetch'])
 /** Outcomes accepted by the `status` filter. */
 const FILTER_STATUSES = new Set(['ok', 'failed'])
+/** Export formats accepted by the `format` parameter. */
+const EXPORT_FORMATS = new Set(['csv', 'json'])
 /** Strict `YYYY-MM-DD` shape; calendar validity is checked separately. */
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+/** Stable column order for CSV exports. */
+const CSV_COLUMNS = [
+  'timestamp',
+  'tool',
+  'ok',
+  'session_id',
+  'provider',
+  'model',
+  'call_id',
+  'root_call_id',
+  'queries',
+  'url',
+  'hosts',
+  'status_code',
+  'source_count',
+  'truncated',
+  'error_code',
+  'error_name',
+  'error_message',
+  'body_kind',
+  'content_length',
+]
 
 /**
  * Read one query parameter, tolerating malformed percent encoding.
@@ -315,6 +340,151 @@ function sendJson(response, status, payload, extraHeaders = {}) {
   response.end(body)
 }
 
+/** @returns {string} filename-safe UTC stamp. */
+function exportStamp() {
+  return new Date().toISOString().replace(/[:.]/gu, '-')
+}
+
+/**
+ * Start a streaming attachment. No `content-length` is sent because the record
+ * count is discovered while scanning.
+ *
+ * @param {import('node:http').ServerResponse} response
+ * @param {'csv' | 'json'} format
+ */
+function beginExport(response, format) {
+  if (isClosed(response)) return
+  response.writeHead(200, {
+    'content-type':
+      format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
+    'content-disposition': `attachment; filename="web-search-logs-${exportStamp()}.${format}"`,
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+}
+
+/**
+ * Write one chunk and wait for `drain` when the socket applies backpressure.
+ * Returns false when the client has gone away.
+ *
+ * @param {import('node:http').ServerResponse} response
+ * @param {string} text
+ * @returns {Promise<boolean>}
+ */
+async function writeChunk(response, text) {
+  if (isClosed(response)) return false
+  if (response.write(text) !== false) return true
+  await new Promise((resolve) => {
+    const done = () => {
+      response.off?.('drain', done)
+      response.off?.('close', done)
+      resolve(undefined)
+    }
+    if (typeof response.once !== 'function') {
+      resolve(undefined)
+      return
+    }
+    response.once('drain', done)
+    response.once('close', done)
+  })
+  return !isClosed(response)
+}
+
+/**
+ * Quote one CSV cell and defuse spreadsheet formula injection.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function csvCell(value) {
+  if (value === undefined || value === null) return ''
+  let text = String(value)
+  if (/^[=+\-@\t\r]/u.test(text)) text = `'${text}`
+  if (/[",\r\n]/u.test(text)) text = `"${text.replace(/"/gu, '""')}"`
+  return text
+}
+
+/**
+ * Flatten one record into the stable CSV column set. Nested source URLs are
+ * reduced to unique hosts; use the JSON export for full fidelity.
+ *
+ * @param {Record<string, any>} record
+ * @returns {string}
+ */
+function csvRow(record) {
+  /** @type {Set<string>} */
+  const hosts = new Set()
+  if (typeof record.url === 'string') {
+    const host = hostOfUrl(record.url)
+    if (host !== '') hosts.add(host)
+  }
+  if (Array.isArray(record.sources)) {
+    for (const source of record.sources) {
+      if (source === null || typeof source !== 'object' || typeof source.url !== 'string') continue
+      const host = hostOfUrl(source.url)
+      if (host !== '') hosts.add(host)
+    }
+  }
+  const queries = Array.isArray(record.queries)
+    ? record.queries.filter((query) => typeof query === 'string').join(' | ')
+    : ''
+  const values = [
+    record.ts,
+    record.tool,
+    record.ok === undefined ? '' : record.ok === false ? 'false' : 'true',
+    record.sessionId,
+    record.provider,
+    record.model,
+    record.callId,
+    record.rootCallId,
+    queries,
+    record.url,
+    [...hosts].join(' | '),
+    Number.isFinite(record.statusCode) ? record.statusCode : '',
+    Number.isFinite(record.sourceCount) ? record.sourceCount : '',
+    record.truncated === true ? 'true' : record.truncated === false ? 'false' : '',
+    record.error?.code,
+    record.error?.name,
+    record.error?.message,
+    record.bodyKind,
+    Number.isFinite(record.contentLength) ? record.contentLength : '',
+  ]
+  return values.map(csvCell).join(',')
+}
+
+/**
+ * Stream all matching records oldest-first in the requested format.
+ *
+ * @param {import('node:http').ServerResponse} response
+ * @param {string[]} files - log paths, oldest first.
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @param {'csv' | 'json'} format
+ * @returns {Promise<void>}
+ */
+async function streamExport(response, files, filter, format) {
+  beginExport(response, format)
+  if (format === 'csv') {
+    // The BOM keeps Excel from decoding UTF-8 CJK text as the local codepage.
+    if (!(await writeChunk(response, `\uFEFF${CSV_COLUMNS.join(',')}\r\n`))) return
+  } else if (!(await writeChunk(response, '['))) {
+    return
+  }
+
+  let first = true
+  for (const file of files) {
+    const completed = await scanLogFile(file, async (record) => {
+      if (!recordMatches(record, filter)) return true
+      const line =
+        format === 'csv' ? `${csvRow(record)}\r\n` : `${first ? '' : ','}${JSON.stringify(record)}`
+      if (format === 'json') first = false
+      return writeChunk(response, line)
+    })
+    if (!completed) return
+  }
+
+  if (format === 'json') await writeChunk(response, ']\n')
+  if (!isClosed(response)) response.end()
+}
+
 /**
  * Answer one log-browser request.
  *
@@ -349,8 +519,21 @@ async function handleLogBrowser(getFile, connection, isEnabled, request, respons
   const filter = buildFilter(request)
   const offset = readCount(paramOf(request, 'offset'), 0, Number.MAX_SAFE_INTEGER)
   const limit = readCount(paramOf(request, 'limit'), DEFAULT_LIMIT, MAX_LIMIT)
+  const format = paramOf(request, 'format').trim()
   try {
     const file = getFile()
+    if (format !== '') {
+      if (!EXPORT_FORMATS.has(format)) {
+        sendJson(response, 400, {
+          ok: false,
+          error: { code: 'INVALID_FORMAT', message: 'format must be csv or json' },
+        })
+        return
+      }
+      const files = await listLogFiles(file)
+      await streamExport(response, files, filter, /** @type {'csv' | 'json'} */ (format))
+      return
+    }
     const { records, total } = await readLogPage(file, filter, offset, limit)
     sendJson(response, 200, {
       ok: true,
@@ -364,6 +547,12 @@ async function handleLogBrowser(getFile, connection, isEnabled, request, respons
       },
     })
   } catch (error) {
+    if (format !== '') {
+      // Headers may already be on the wire; ending the response is the only
+      // safe signal left, so the partial export stays obviously incomplete.
+      if (!isClosed(response)) response.end()
+      return
+    }
     sendJson(response, 200, {
       ok: false,
       error: {

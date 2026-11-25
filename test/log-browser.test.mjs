@@ -84,6 +84,43 @@ async function get({ q, tool, status, from, to, host, tz, offset, limit, headers
   return { status: response.status, payload: response.payload === '' ? null : JSON.parse(response.payload) }
 }
 
+/** One trusted export request; collects streamed chunks instead of JSON. */
+async function getExport(params) {
+  const query = new URLSearchParams(params).toString()
+  const request = {
+    method: 'GET',
+    url: `${LOG_BROWSER_PATH}?${query}`,
+    headers: { ...trustedHeaders },
+    socket: { remoteAddress: '127.0.0.1' },
+  }
+  const response = {
+    status: undefined,
+    headers: undefined,
+    chunks: [],
+    ended: false,
+    writeHead(status, headers) {
+      this.status = status
+      this.headers = headers
+    },
+    write(chunk) {
+      this.chunks.push(String(chunk))
+      return true
+    },
+    end(payload = '') {
+      if (payload !== '') this.chunks.push(String(payload))
+      this.ended = true
+    },
+  }
+  await route.handler(request, response)
+  return {
+    status: response.status,
+    headers: response.headers,
+    chunks: response.chunks,
+    body: response.chunks.join(''),
+    ended: response.ended,
+  }
+}
+
 // --- Setup: temp log with a mix of web_search and web_fetch records. ---
 const records = [
   {
@@ -379,6 +416,79 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   const paged = await get({ tool: 'web_search', offset: 0, limit: 1 })
   assert.deepEqual(paged.payload.value.records.map((record) => record.callId), ['c3'])
   assert.equal(paged.payload.value.hasMore, true)
+}
+
+// --- Streaming exports ---
+const csvFile = join(tmpDir, 'export.jsonl')
+await writeFile(
+  csvFile,
+  jsonl([
+    {
+      v: 1,
+      ts: '2026-01-03T00:00:00.000Z',
+      tool: 'web_search',
+      callId: 'csv1',
+      queries: ['=1+1', 'a,b', 'quote"q', 'line\nbreak'],
+      ok: true,
+      sourceCount: 1,
+      sources: [{ url: 'https://www.Example.com/a', title: 'Example' }],
+      sessionId: 's1',
+    },
+    {
+      v: 1,
+      ts: '2026-01-03T00:00:01.000Z',
+      tool: 'web_fetch',
+      callId: 'csv2',
+      url: 'https://example.com/x',
+      ok: false,
+      error: { code: 'TIMEOUT', name: 'Error', message: 'took, too long' },
+    },
+  ]),
+)
+installLogBrowserRoute(fakeCtx, () => csvFile)
+
+{
+  const csv = await getExport({ format: 'csv' })
+  assert.equal(csv.status, 200)
+  assert.match(csv.headers['content-type'], /^text\/csv/)
+  assert.match(csv.headers['content-disposition'], /^attachment; filename="web-search-logs-.*\.csv"$/)
+  assert.equal(csv.ended, true)
+  assert.ok(csv.chunks.length > 2, 'the export streams instead of buffering one body')
+  assert.ok(csv.body.startsWith('\uFEFF'), 'UTF-8 BOM keeps CJK readable in spreadsheet apps')
+  assert.ok(
+    csv.body.includes(
+      'timestamp,tool,ok,session_id,provider,model,call_id,root_call_id,queries,url,hosts,status_code,source_count,truncated,error_code,error_name,error_message,body_kind,content_length',
+    ),
+    'the header names every exported column',
+  )
+  assert.ok(csv.body.includes('"\'=1+1 | a,b | quote""q | line\nbreak"'), 'CSV escapes and defuses formulas')
+  assert.ok(csv.body.includes('example.com'), 'hosts are flattened and www. is normalized')
+  assert.ok(csv.body.includes('TIMEOUT'))
+  assert.ok(csv.body.includes('"took, too long"'), 'commas are quoted')
+  assert.equal(csv.body.split('\r\n').filter(Boolean).length, 3, 'header plus two records')
+}
+
+{
+  const json = await getExport({ format: 'json', tool: 'web_fetch' })
+  assert.equal(json.status, 200)
+  assert.match(json.headers['content-type'], /^application\/json/)
+  assert.match(json.headers['content-disposition'], /\.json"$/)
+  assert.ok(json.chunks.length > 1, 'JSON is streamed as an array, not one blob')
+  const records = JSON.parse(json.body)
+  assert.equal(records.length, 1)
+  assert.equal(records[0].callId, 'csv2')
+  assert.equal(records[0].error.code, 'TIMEOUT')
+}
+
+{
+  const filtered = await getExport({ format: 'csv', q: 'no-such-record' })
+  assert.equal(filtered.body.split('\r\n').filter(Boolean).length, 1, 'only the header is exported')
+}
+
+{
+  const invalid = await getExport({ format: 'xml' })
+  assert.equal(invalid.status, 400)
+  assert.equal(JSON.parse(invalid.body).error.code, 'INVALID_FORMAT')
 }
 
 installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
