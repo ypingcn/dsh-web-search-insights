@@ -295,12 +295,145 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
     await act(async () => {
       button.props.onClick()
     })
-    hrefs.push(...renderer.root.findAllByType('a').map((node) => node.props.href))
+    hrefs.push(
+      ...renderer.root
+        .findAllByType('a')
+        .filter((node) => node.props.className !== 'wsl-log-export-link')
+        .map((node) => node.props.href),
+    )
   }
   assert.deepEqual(hrefs, [safe, safe], 'unsafe and malformed URLs remain non-clickable text')
   const rendered = JSON.stringify(renderer.toJSON())
   assert.match(rendered, /javascript:alert\(1\)/)
   assert.match(rendered, /ftp:\/\/files\.test\/a/)
+})
+
+test('filters and export links share one normalized query', async (context) => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return logResponse([])
+  }
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+  })
+
+  const selects = renderer.root.findAll((node) => node.type === 'select')
+  await act(async () => {
+    selects[0].props.onChange({ target: { value: 'web_fetch' } })
+  })
+  await act(async () => {
+    selects[1].props.onChange({ target: { value: 'failed' } })
+  })
+  const inputByLabel = (label) =>
+    renderer.root.find((node) => node.type === 'input' && node.props['aria-label'] === label)
+  await act(async () => {
+    inputByLabel(t('log.filterFrom')).props.onChange({ target: { value: '2026-11-01' } })
+  })
+  await act(async () => {
+    inputByLabel(t('log.filterTo')).props.onChange({ target: { value: '2026-11-20' } })
+  })
+  await act(async () => {
+    inputByLabel(t('log.filterHost')).props.onChange({ target: { value: 'www.Example.com' } })
+  })
+
+  const lastRequest = new URL(requests.at(-1), 'http://local.test')
+  assert.equal(lastRequest.searchParams.get('tool'), 'web_fetch')
+  assert.equal(lastRequest.searchParams.get('status'), 'failed')
+  assert.equal(lastRequest.searchParams.get('from'), '2026-11-01')
+  assert.equal(lastRequest.searchParams.get('to'), '2026-11-20')
+  assert.equal(lastRequest.searchParams.get('host'), 'www.Example.com', 'the host is sent raw')
+  assert.equal(
+    lastRequest.searchParams.get('tz'),
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    'day filters use the browser zone',
+  )
+
+  const exportHrefs = renderer.root
+    .findAll((node) => node.type === 'a' && node.props.className === 'wsl-log-export-link')
+    .map((node) => new URL(node.props.href, 'http://local.test'))
+  assert.equal(exportHrefs.length, 2)
+  for (const href of exportHrefs) {
+    assert.equal(href.searchParams.get('host'), 'www.Example.com')
+    assert.equal(href.searchParams.get('tool'), 'web_fetch')
+    assert.equal(href.searchParams.get('status'), 'failed')
+    assert.equal(href.searchParams.get('from'), '2026-11-01')
+    assert.equal(href.searchParams.get('to'), '2026-11-20')
+  }
+  assert.deepEqual(
+    exportHrefs.map((href) => href.searchParams.get('format')).sort(),
+    ['csv', 'json'],
+  )
+})
+
+test('a day or keyword in the statistics view drills into filtered logs', async (context) => {
+  const statsFixture = {
+    timeZone: 'Asia/Shanghai',
+    from: '2026-11-14',
+    to: '2026-11-20',
+    generatedAt: '2026-11-20T10:00:00.000Z',
+    coverage: { files: 1, unreadableFiles: 0, matchedRecords: 3 },
+    totals: { calls: 3, queries: 3, sessions: 1, failedCalls: 0, sources: 1 },
+    daily: [
+      { day: '2026-11-14', calls: 1, queries: 1, sessions: 1, failedCalls: 0, sources: 0 },
+      { day: '2026-11-15', calls: 2, queries: 2, sessions: 1, failedCalls: 0, sources: 1 },
+    ],
+    keywords: {
+      queries: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh 插件开发', count: 3 }] },
+      terms: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh', count: 3 }] },
+    },
+    fetch: {
+      calls: 0,
+      failedCalls: 0,
+      succeededCalls: 0,
+      failedRate: 0,
+      truncatedCalls: 0,
+      distinctHosts: 0,
+      statuses: [],
+      hosts: [],
+      errors: [],
+      coverage: { matchedRecords: 0 },
+    },
+  }
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    if (String(url).includes('/stats')) return response({ ok: true, value: statsFixture })
+    return logResponse([])
+  }
+  const renderer = await mount(React.createElement(statsSlot.component, { t }))
+  context.after(() => unmount(renderer))
+  await act(async () => {})
+
+  const bars = renderer.root.findAll(
+    (node) => node.type === 'button' && node.props.className === 'wss-bar-slot',
+  )
+  assert.equal(bars.length, 2)
+  await act(async () => {
+    bars[0].props.onClick()
+  })
+  const dayRequest = new URL(
+    requests.filter((url) => url.includes('/logs')).at(-1),
+    'http://local.test',
+  )
+  assert.equal(dayRequest.searchParams.get('from'), '2026-11-14')
+  assert.equal(dayRequest.searchParams.get('to'), '2026-11-14')
+  assert.equal(dayRequest.searchParams.get('tool'), null, 'drill-down starts from a clean filter set')
+
+  const keywordDrill = renderer.root.find(
+    (node) => node.type === 'button' && node.props.className === 'wss-keyword-logs',
+  )
+  await act(async () => {
+    keywordDrill.props.onClick()
+  })
+  const keywordRequest = new URL(
+    requests.filter((url) => url.includes('/logs')).at(-1),
+    'http://local.test',
+  )
+  assert.equal(keywordRequest.searchParams.get('q'), 'dsh 插件开发')
+  assert.equal(keywordRequest.searchParams.get('from'), null, 'a keyword drill replaces the day filter')
 })
 
 test('same-origin requests rely on host authentication without a plugin header', async (context) => {

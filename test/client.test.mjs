@@ -401,6 +401,24 @@ const statsFixture = {
       ],
     },
   },
+  fetch: {
+    calls: 4,
+    failedCalls: 1,
+    succeededCalls: 3,
+    failedRate: 0.25,
+    truncatedCalls: 1,
+    distinctHosts: 2,
+    statuses: [
+      { status: '200', count: 3 },
+      { status: 'error', count: 1 },
+    ],
+    hosts: [
+      { host: 'example.com', count: 3 },
+      { host: 'docs.example.com', count: 1 },
+    ],
+    errors: [{ code: 'TIMEOUT', count: 1 }],
+    coverage: { matchedRecords: 4, earliestDay: '2026-11-01' },
+  },
 }
 stateOverrides.set(null, statsFixture)
 stateOverrides.set('loading', 'ready')
@@ -418,8 +436,8 @@ assert.equal(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tab"/g) ?? []).length,
-  3,
-  'the view switcher exposes all three tabs',
+  5,
+  'the view switcher exposes the search, keyword, cloud, fetch, and log tabs',
 )
 assert.match(
   statsReadyText,
@@ -433,8 +451,8 @@ assert.match(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tabpanel"/g) ?? []).length,
-  3,
-  'all three views render as tab panels',
+  5,
+  'every view renders as a tab panel',
 )
 assert.match(
   statsReadyText,
@@ -470,6 +488,50 @@ assert.equal(
 )
 assert.match(statsReadyText, /时区：Asia\/Shanghai/, 'the resolved time zone is echoed')
 assert.match(statsReadyText, /2026-11-01/, 'the earliest retained day is reported')
+assert.match(statsReadyText, /导出快照/, 'the snapshot export link is offered')
+assert.match(
+  statsReadyText,
+  /查看 2026-11-14 的日志/,
+  'each day links to its audit-log records',
+)
+assert.match(
+  statsReadyText,
+  /在日志中查看「dsh 插件开发」/,
+  'each keyword drills into the log view separately from filtering the list',
+)
+assert.match(statsReadyText, /抓取统计/, 'the fetch panel is present')
+assert.match(statsReadyText, /example\.com/, 'fetch source hosts are ranked')
+assert.match(statsReadyText, /TIMEOUT/, 'fetch error codes are ranked')
+
+// An empty window still offers a way into the log tab so records outside the
+// statistics range remain reachable.
+stateOverrides.set(null, {
+  ...statsFixture,
+  totals: { calls: 0, queries: 0, sessions: 0, failedCalls: 0, sources: 0 },
+  daily: [],
+  keywords: {
+    queries: { total: 0, distinct: 0, overflow: 0, items: [] },
+    terms: { total: 0, distinct: 0, overflow: 0, items: [] },
+  },
+  fetch: {
+    calls: 0,
+    failedCalls: 0,
+    succeededCalls: 0,
+    failedRate: 0,
+    truncatedCalls: 0,
+    distinctHosts: 0,
+    statuses: [],
+    hosts: [],
+    errors: [],
+    coverage: { matchedRecords: 0 },
+  },
+})
+stateOverrides.set('loading', 'ready')
+stateOverrides.set(30, 7)
+const statsEmptyText = JSON.stringify(statsPane.component({ t }))
+stateOverrides.clear()
+assert.match(statsEmptyText, /还没有可统计的搜索记录/, 'the empty state is explained')
+assert.match(statsEmptyText, /查看日志/, 'the empty state still reaches the audit log')
 
 // Selecting the keyword tab flips the two panels instead of appending the
 // keyword list below the chart.
