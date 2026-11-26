@@ -218,7 +218,9 @@ test('a stale log response cannot replace a newer filtered page', async (context
   })
   assert.equal(requests.length, 1)
   await act(async () => {
-    byClass(renderer, 'wsl-log-search-input', 'input').props.onChange({ target: { value: 'new' } })
+    renderer.root
+      .find((node) => node.type === 'select' && node.props['aria-label'] === t('log.filterTool'))
+      .props.onChange({ target: { value: 'web_fetch' } })
   })
   assert.equal(requests.length, 2)
   assert.equal(requests[0].options.signal?.aborted, true, 'changing the filter aborts the older request')
@@ -289,7 +291,7 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
 
   const hrefs = []
   const expandButtons = renderer.root.findAll(
-    (node) => node.type === 'button' && node.props.className === 'wsl-log-expand',
+    (node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle',
   )
   for (const button of expandButtons) {
     await act(async () => {
@@ -337,6 +339,9 @@ test('filters and export links share one normalized query', async (context) => {
   })
   await act(async () => {
     inputByLabel(t('log.filterHost')).props.onChange({ target: { value: 'www.Example.com' } })
+  })
+  await act(async () => {
+    inputByLabel(t('log.filterHost')).props.onKeyDown({ key: 'Enter', preventDefault() {} })
   })
 
   const lastRequest = new URL(requests.at(-1), 'http://local.test')
