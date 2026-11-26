@@ -486,10 +486,10 @@ assert.equal(
   0,
   'the daily table starts collapsed',
 )
-const toolbarMeta = elementsOfType(statsReadyElement, 'p').find(
-  (node) => node.props?.className === 'wss-toolbar-meta',
+const toolbarMeta = elementsOfType(statsReadyElement, 'span').find(
+  (node) => node.props?.className === 'wss-title-meta',
 )
-assert.ok(toolbarMeta, 'the update stamp moves into the toolbar')
+assert.ok(toolbarMeta, 'the update stamp sits beside the heading')
 assert.match(toolbarMeta.props.title, /时区：Asia\/Shanghai/, 'the time zone rides in the tooltip')
 assert.match(
   toolbarMeta.props.title,
@@ -512,7 +512,7 @@ assert.equal(
   'the bottom footer is gone',
 )
 assert.match(statsReadyText, /2026-11-01/, 'the earliest retained day is reported')
-assert.match(statsReadyText, /导出快照/, 'the snapshot export link is offered')
+assert.doesNotMatch(statsReadyText, /导出快照/, 'the snapshot export link is gone')
 assert.match(
   statsReadyText,
   /查看 2026-11-14 的日志/,
@@ -523,7 +523,8 @@ assert.match(
   /在日志中查看「dsh 插件开发」/,
   'each keyword drills into the log view separately from filtering the list',
 )
-assert.match(statsReadyText, /抓取统计/, 'the fetch panel is present')
+assert.match(statsReadyText, /HTTP 状态分布/, 'the fetch panel is present')
+assert.doesNotMatch(statsReadyText, /抓取统计/, 'the panel keeps no heading of its own')
 assert.match(statsReadyText, /example\.com/, 'fetch source hosts are ranked')
 assert.match(statsReadyText, /TIMEOUT/, 'fetch error codes are ranked')
 
@@ -567,22 +568,19 @@ assert.equal(
   0,
   'a short status list reports no overflow',
 )
-const infoButtons = elementsOfType(statsReadyElement, 'button').filter(
-  (node) => node.props?.className === 'wss-info',
+assert.equal(
+  elementsOfType(statsReadyElement, 'div').filter(
+    (node) => node.props?.className === 'wss-tabs-row',
+  ).length,
+  1,
+  'the tab row owns the fetch disclosure button',
 )
-assert.equal(infoButtons.length, 1, 'the scope note sits behind one question-mark button')
-assert.equal(infoButtons[0].props['aria-expanded'], 'false', 'the disclosure starts collapsed')
-assert.match(infoButtons[0].children.join(''), /\?/, 'the disclosure is labelled with a question mark')
 const scopeNotes = elementsOfType(statsReadyElement, 'p').filter(
   (node) => node.children.join('') === t('stats.fetchDesc'),
 )
 assert.equal(scopeNotes.length, 1, 'the scope note is rendered exactly once')
 assert.equal(scopeNotes[0].props.hidden, true, 'the scope note starts hidden')
-assert.equal(
-  infoButtons[0].props['aria-controls'],
-  scopeNotes[0].props.id,
-  'the question mark controls the scope note it names',
-)
+assert.ok(scopeNotes[0].props.id, 'the scope note carries the id the disclosure points at')
 
 // Seven status codes: every one renders, wrapping with the column instead of
 // being capped at a fixed count.

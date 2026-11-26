@@ -356,6 +356,25 @@ test('filters travel as one normalized query', async (context) => {
     0,
     'the log tab offers no export affordance',
   )
+  assert.equal(
+    renderer.root.findAll((node) => node.props.className === 'wsl-log-filter-actions').length,
+    0,
+    'no apply/clear bar remains; the toolbar owns those actions',
+  )
+
+  const reset = renderer.root.find(
+    (node) => node.type === 'button' && node.children.join('') === t('log.reset'),
+  )
+  assert.ok(reset, 'the reset button sits in the toolbar')
+  await act(async () => {
+    reset.props.onClick()
+  })
+  const resetRequest = new URL(requests.at(-1), 'http://local.test')
+  assert.equal(resetRequest.searchParams.get('tool'), null, 'reset drops the tool filter')
+  assert.equal(resetRequest.searchParams.get('status'), null, 'reset drops the outcome filter')
+  assert.equal(resetRequest.searchParams.get('from'), null, 'reset drops the start date')
+  assert.equal(resetRequest.searchParams.get('to'), null, 'reset drops the end date')
+  assert.equal(resetRequest.searchParams.get('host'), null, 'reset drops the domain filter')
 })
 
 test('a day or keyword in the statistics view drills into filtered logs', async (context) => {
@@ -639,7 +658,7 @@ test('log rows group by local day and expand from the row itself', async (contex
 
   const localDays = new Set(records.map((record) => new Date(record.ts).toDateString()))
   const dayHeaders = renderer.root.findAll(
-    (node) => node.type === 'h4' && node.props.className === 'wsl-log-day',
+    (node) => node.type === 'h3' && node.props.className === 'wsl-log-day',
   )
   assert.equal(dayHeaders.length, localDays.size, 'one sticky header per local day')
 
@@ -676,4 +695,36 @@ test('log rows group by local day and expand from the row itself', async (contex
     (node) => node.props.className === 'wsl-log-row' && node.props['data-failed'] === 'true',
   )
   assert.equal(failedRows.length, 1, 'only the failed record is tinted')
+})
+
+test('the search button commits a pending edit immediately', async (context) => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return logResponse([])
+  }
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+  })
+  assert.equal(requests.length, 1)
+
+  await act(async () => {
+    byClass(renderer, 'wsl-log-search-input', 'input').props.onChange({
+      target: { value: '插件' },
+    })
+  })
+  assert.equal(requests.length, 1, 'the debounce has not fired yet')
+
+  await act(async () => {
+    renderer.root
+      .find((node) => node.type === 'button' && node.children.join('') === t('log.search'))
+      .props.onClick()
+  })
+  assert.equal(requests.length, 2, 'pressing search bypasses the debounce')
+  assert.equal(
+    new URL(requests.at(-1), 'http://local.test').searchParams.get('q'),
+    '插件',
+  )
 })
