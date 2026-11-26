@@ -486,7 +486,31 @@ assert.equal(
   0,
   'the daily table starts collapsed',
 )
-assert.match(statsReadyText, /时区：Asia\/Shanghai/, 'the resolved time zone is echoed')
+const toolbarMeta = elementsOfType(statsReadyElement, 'p').find(
+  (node) => node.props?.className === 'wss-toolbar-meta',
+)
+assert.ok(toolbarMeta, 'the update stamp moves into the toolbar')
+assert.match(toolbarMeta.props.title, /时区：Asia\/Shanghai/, 'the time zone rides in the tooltip')
+assert.match(
+  toolbarMeta.props.title,
+  /最早可回溯到 2026-11-01/,
+  'the coverage note rides in the tooltip',
+)
+const clockStamps = elementsOfType(toolbarMeta, 'time').filter((node) =>
+  /^\D*\d{1,2}:\d{2}:\d{2}$/.test(node.children.join('')),
+)
+assert.equal(clockStamps.length, 1, 'the toolbar shows only the clock time')
+assert.doesNotMatch(
+  clockStamps[0].children.join(''),
+  /\d{4}/,
+  'the visible stamp drops the date',
+)
+assert.equal(clockStamps[0].props.dateTime, statsFixture.generatedAt, 'the full instant stays in the markup')
+assert.equal(
+  elementsOfType(statsReadyElement, 'p').filter((node) => node.props?.className === 'wss-foot').length,
+  0,
+  'the bottom footer is gone',
+)
 assert.match(statsReadyText, /2026-11-01/, 'the earliest retained day is reported')
 assert.match(statsReadyText, /导出快照/, 'the snapshot export link is offered')
 assert.match(

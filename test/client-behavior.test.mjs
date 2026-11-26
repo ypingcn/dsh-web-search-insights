@@ -426,6 +426,11 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
   assert.equal(dayRequest.searchParams.get('from'), '2026-11-14')
   assert.equal(dayRequest.searchParams.get('to'), '2026-11-14')
   assert.equal(dayRequest.searchParams.get('tool'), null, 'drill-down starts from a clean filter set')
+  assert.equal(
+    renderer.root.findAll((node) => node.props?.['aria-label'] === t('stats.rangeGroup')).length,
+    0,
+    'the log tab hides the range selector, which never scopes the list',
+  )
 
   const keywordDrill = renderer.root.find(
     (node) => node.type === 'button' && node.props.className === 'wss-keyword-logs',
