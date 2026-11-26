@@ -527,6 +527,124 @@ assert.match(statsReadyText, /抓取统计/, 'the fetch panel is present')
 assert.match(statsReadyText, /example\.com/, 'fetch source hosts are ranked')
 assert.match(statsReadyText, /TIMEOUT/, 'fetch error codes are ranked')
 
+// The fetch tab keeps three cards: the failure count and its rate share one
+// card, the host total is not repeated above the ranking, and ranked rows show
+// a bare count instead of repeating the unit on every line.
+const statsSpans = elementsOfType(statsReadyElement, 'span')
+assert.deepEqual(
+  statsSpans
+    .filter((node) => node.props?.className === 'wss-metric-label')
+    .map((node) => node.children.join('')),
+  ['搜索次数', '关键词总数', '涉及会话', '失败次数', '抓取次数', '抓取失败', '涉及域名'],
+  'the fetch panel folds the failure rate into the failure card',
+)
+assert.deepEqual(
+  elementsOfType(statsReadyElement, 'strong')
+    .filter((node) => node.props?.className === 'wss-metric-value')
+    .map((node) => node.children.join('')),
+  ['5', '9', '2', '1', '4', '1（25%）', '2'],
+  'the failure rate rides in the failure card value instead of its own hint',
+)
+assert.equal(
+  statsSpans.filter((node) => node.props?.className === 'wss-metric-hint').length,
+  0,
+  'no metric card carries a permanent hint line',
+)
+assert.deepEqual(
+  statsSpans
+    .filter((node) => node.props?.className === 'wss-rank-count')
+    .map((node) => node.children.join('')),
+  ['3', '1', '3', '1', '1'],
+  'ranked rows drop the repeated count unit',
+)
+assert.doesNotMatch(
+  statsReadyText,
+  /共 2 个不同域名/,
+  'the domain total is gone; the metric card already reports it',
+)
+assert.equal(
+  statsSpans.filter((node) => node.props?.className === 'wss-subhead-meta').length,
+  0,
+  'a short status list reports no overflow',
+)
+const infoButtons = elementsOfType(statsReadyElement, 'button').filter(
+  (node) => node.props?.className === 'wss-info',
+)
+assert.equal(infoButtons.length, 1, 'the scope note sits behind one question-mark button')
+assert.equal(infoButtons[0].props['aria-expanded'], 'false', 'the disclosure starts collapsed')
+assert.match(infoButtons[0].children.join(''), /\?/, 'the disclosure is labelled with a question mark')
+const scopeNotes = elementsOfType(statsReadyElement, 'p').filter(
+  (node) => node.children.join('') === t('stats.fetchDesc'),
+)
+assert.equal(scopeNotes.length, 1, 'the scope note is rendered exactly once')
+assert.equal(scopeNotes[0].props.hidden, true, 'the scope note starts hidden')
+assert.equal(
+  infoButtons[0].props['aria-controls'],
+  scopeNotes[0].props.id,
+  'the question mark controls the scope note it names',
+)
+
+// Seven status codes: every one renders, wrapping with the column instead of
+// being capped at a fixed count.
+stateOverrides.set(null, {
+  ...statsFixture,
+  fetch: {
+    ...statsFixture.fetch,
+    statuses: [
+      { status: '200', count: 9 },
+      { status: '404', count: 7 },
+      { status: 'error', count: 5 },
+      { status: '500', count: 4 },
+      { status: '403', count: 3 },
+      { status: '301', count: 2 },
+      { status: 'unknown', count: 1 },
+    ],
+    errors: [],
+  },
+})
+stateOverrides.set(30, 7)
+const manyStatusElement = statsPane.component({ t })
+stateOverrides.clear()
+const statusLists = elementsOfType(manyStatusElement, 'ol').filter(
+  (node) => node.props?.className === 'wss-rank wss-rank-inline',
+)
+assert.equal(statusLists.length, 1, 'the status distribution keeps its own inline row')
+assert.deepEqual(
+  statusLists[0].children.map((row) => row.children[0].children.join('')),
+  ['200', '404', '500', '403', '301', '网络错误', '未知状态'],
+  'every status renders, with worded statuses moved last',
+)
+assert.deepEqual(
+  statusLists[0].children.map((row) => row.children[0].props.className),
+  [
+    'wss-rank-label wss-status-ok',
+    'wss-rank-label wss-status-warn',
+    'wss-rank-label wss-status-error',
+    'wss-rank-label wss-status-warn',
+    'wss-rank-label wss-status-redirect',
+    'wss-rank-label wss-status-error',
+    'wss-rank-label wss-status-unknown',
+  ],
+  'each status badge is tinted by its HTTP class',
+)
+assert.equal(
+  elementsOfType(manyStatusElement, 'span').filter(
+    (node) => node.props?.className === 'wss-subhead-meta',
+  ).length,
+  0,
+  'nothing is hidden, so no overflow note is needed',
+)
+assert.match(
+  JSON.stringify(manyStatusElement),
+  /错误码排行/,
+  'the error ranking keeps its section even when nothing failed',
+)
+assert.match(
+  JSON.stringify(manyStatusElement),
+  /没有失败的抓取记录/,
+  'an empty error ranking says so instead of disappearing',
+)
+
 // An empty window still offers a way into the log tab so records outside the
 // statistics range remain reachable.
 stateOverrides.set(null, {
