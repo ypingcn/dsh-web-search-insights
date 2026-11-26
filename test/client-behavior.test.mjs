@@ -297,12 +297,7 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
     await act(async () => {
       button.props.onClick()
     })
-    hrefs.push(
-      ...renderer.root
-        .findAllByType('a')
-        .filter((node) => node.props.className !== 'wsl-log-export-link')
-        .map((node) => node.props.href),
-    )
+    hrefs.push(...renderer.root.findAllByType('a').map((node) => node.props.href))
   }
   assert.deepEqual(hrefs, [safe, safe], 'unsafe and malformed URLs remain non-clickable text')
   const rendered = JSON.stringify(renderer.toJSON())
@@ -310,7 +305,7 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
   assert.match(rendered, /ftp:\/\/files\.test\/a/)
 })
 
-test('filters and export links share one normalized query', async (context) => {
+test('filters travel as one normalized query', async (context) => {
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
@@ -356,20 +351,10 @@ test('filters and export links share one normalized query', async (context) => {
     'day filters use the browser zone',
   )
 
-  const exportHrefs = renderer.root
-    .findAll((node) => node.type === 'a' && node.props.className === 'wsl-log-export-link')
-    .map((node) => new URL(node.props.href, 'http://local.test'))
-  assert.equal(exportHrefs.length, 2)
-  for (const href of exportHrefs) {
-    assert.equal(href.searchParams.get('host'), 'www.Example.com')
-    assert.equal(href.searchParams.get('tool'), 'web_fetch')
-    assert.equal(href.searchParams.get('status'), 'failed')
-    assert.equal(href.searchParams.get('from'), '2026-11-01')
-    assert.equal(href.searchParams.get('to'), '2026-11-20')
-  }
-  assert.deepEqual(
-    exportHrefs.map((href) => href.searchParams.get('format')).sort(),
-    ['csv', 'json'],
+  assert.equal(
+    renderer.root.findAll((node) => node.props.className === 'wsl-log-export').length,
+    0,
+    'the log tab offers no export affordance',
   )
 })
 
@@ -480,4 +465,215 @@ test('same-origin requests rely on host authentication without a plugin header',
     assert.equal(headers.has('x-dsh-web-search-insights'), false)
     assert.ok(options?.credentials === undefined || options.credentials === 'same-origin')
   }
+})
+
+test('only failed log rows carry a visible outcome badge', async (context) => {
+  const records = [
+    { callId: 'ok-1', tool: 'web_search', ok: true, ts: '2026-01-01T00:00:01Z', queries: ['dsh'] },
+    {
+      callId: 'err-1',
+      tool: 'web_fetch',
+      ok: false,
+      ts: '2026-01-01T00:00:02Z',
+      url: 'https://fail.test/a',
+      error: { message: 'TIMEOUT' },
+    },
+  ]
+  globalThis.fetch = async () => logResponse(records)
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+  })
+
+  const badges = renderer.root.findAll(
+    (node) =>
+      node.type === 'span' &&
+      typeof node.props.className === 'string' &&
+      node.props.className.startsWith('wsl-log-status'),
+  )
+  assert.equal(badges.length, 1, 'successful rows render no visible outcome badge')
+  assert.equal(badges[0].props.className, 'wsl-log-status wsl-log-status-err')
+
+  // The outcome still reaches assistive tech: the success row keeps sr-only text.
+  const silentOk = renderer.root.findAll(
+    (node) => node.type === 'span' && node.props.className === 'wsl-sr' && node.children.join('') === t('log.ok'),
+  )
+  assert.equal(silentOk.length, 1, 'the success outcome stays available to screen readers')
+})
+
+test('the fetch scope note sits behind a question-mark disclosure', async (context) => {
+  const statsFixture = {
+    timeZone: 'Asia/Shanghai',
+    from: '2026-11-14',
+    to: '2026-11-20',
+    generatedAt: '2026-11-20T10:00:00.000Z',
+    coverage: { files: 1, unreadableFiles: 0, matchedRecords: 5 },
+    totals: { calls: 3, queries: 3, sessions: 1, failedCalls: 0, sources: 1 },
+    daily: [{ day: '2026-11-14', calls: 3, queries: 3, sessions: 1, failedCalls: 0, sources: 1 }],
+    keywords: {
+      queries: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh', count: 3 }] },
+      terms: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh', count: 3 }] },
+    },
+    fetch: {
+      calls: 4,
+      failedCalls: 1,
+      succeededCalls: 3,
+      failedRate: 0.25,
+      truncatedCalls: 0,
+      distinctHosts: 2,
+      statuses: [{ status: '200', count: 3 }],
+      hosts: [{ host: 'example.com', count: 4 }],
+      errors: [],
+      coverage: { matchedRecords: 4 },
+    },
+  }
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats') ? response({ ok: true, value: statsFixture }) : logResponse([])
+  const renderer = await mount(React.createElement(statsSlot.component, { t }))
+  context.after(() => unmount(renderer))
+  await act(async () => {})
+
+  const fetchTab = renderer.root.find(
+    (node) =>
+      node.type === 'button' &&
+      node.props.role === 'tab' &&
+      node.children.join('') === t('stats.tabFetch'),
+  )
+  await act(async () => {
+    fetchTab.props.onClick()
+  })
+
+  const info = () => byClass(renderer, 'wss-info', 'button')
+  const scopeNote = () =>
+    renderer.root.find(
+      (node) => node.type === 'p' && node.props.id === info().props['aria-controls'],
+    )
+  assert.equal(info().props['aria-expanded'], 'false')
+  assert.equal(scopeNote().props.hidden, true, 'the scope note starts hidden')
+
+  await act(async () => {
+    info().props.onClick()
+  })
+  assert.equal(info().props['aria-expanded'], 'true')
+  assert.equal(scopeNote().props.hidden, false, 'pressing the question mark reveals the scope note')
+
+  await act(async () => {
+    info().props.onClick()
+  })
+  assert.equal(info().props['aria-expanded'], 'false')
+  assert.equal(scopeNote().props.hidden, true, 'pressing again collapses it')
+
+  const values = renderer.root
+    .findAll((node) => node.type === 'strong' && node.props.className === 'wss-metric-value')
+    .map((node) => node.children.join(''))
+  assert.ok(values.includes('1（25%）'), 'the failure rate is parenthesised inside the failure value')
+})
+
+test('the log search waits for a typing pause and never leaks an IME composition', async (context) => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return logResponse([])
+  }
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+  })
+  assert.equal(requests.length, 1)
+
+  const input = () => byClass(renderer, 'wsl-log-search-input', 'input')
+  await act(async () => {
+    input().props.onChange({ target: { value: 'cha' } })
+  })
+  assert.equal(requests.length, 1, 'typing alone does not fetch')
+  assert.equal(input().props.value, 'cha', 'the draft renders immediately')
+
+  // A live composition keeps the draft local no matter how long the pause is.
+  await act(async () => {
+    input().props.onCompositionStart()
+  })
+  await act(async () => {
+    input().props.onChange({ target: { value: 'chajian' } })
+  })
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  })
+  assert.equal(requests.length, 1, 'a composition never reaches the host')
+  assert.equal(input().props.value, 'chajian', 'the composing text stays visible')
+
+  await act(async () => {
+    input().props.onCompositionEnd()
+  })
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  })
+  assert.equal(requests.length, 2, 'the finished text fetches once')
+  assert.equal(
+    new URL(requests.at(-1), 'http://local.test').searchParams.get('q'),
+    'chajian',
+    'the committed query is the composed text, not its pinyin',
+  )
+})
+
+test('log rows group by local day and expand from the row itself', async (context) => {
+  const records = [
+    { callId: 'a', tool: 'web_fetch', url: 'https://a.test/', ok: true, ts: '2026-11-27T02:00:00Z' },
+    {
+      callId: 'b',
+      tool: 'web_search',
+      ok: false,
+      ts: '2026-11-27T01:00:00Z',
+      queries: ['boom'],
+      error: { message: 'TIMEOUT' },
+    },
+    { callId: 'c', tool: 'web_fetch', url: 'https://c.test/', ok: true, ts: '2026-11-26T04:00:00Z' },
+  ]
+  globalThis.fetch = async () => logResponse(records)
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+  })
+
+  const localDays = new Set(records.map((record) => new Date(record.ts).toDateString()))
+  const dayHeaders = renderer.root.findAll(
+    (node) => node.type === 'h4' && node.props.className === 'wsl-log-day',
+  )
+  assert.equal(dayHeaders.length, localDays.size, 'one sticky header per local day')
+
+  const reads = renderer.root.findAll(
+    (node) => node.type === 'span' && node.props.className === 'wsl-log-time',
+  )
+  assert.ok(reads.length > 0)
+  for (const node of reads) {
+    assert.match(node.children.join(''), /^\d{1,2}:\d{2}:\d{2}$/, 'the row keeps only the clock time')
+    assert.match(node.props.title, /\d{4}/, 'the full timestamp stays in the title')
+  }
+
+  const toggles = () =>
+    renderer.root.findAll(
+      (node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle',
+    )
+  assert.equal(toggles().length, 3, 'the row head is the toggle, with no per-row label')
+  assert.equal(toggles()[0].props['aria-expanded'], 'false')
+  assert.equal(
+    renderer.root.findAll((node) => node.props.className === 'wsl-log-detail').length,
+    0,
+    'details start collapsed',
+  )
+  await act(async () => {
+    toggles()[0].props.onClick()
+  })
+  assert.equal(toggles()[0].props['aria-expanded'], 'true')
+  assert.equal(
+    renderer.root.findAll((node) => node.props.className === 'wsl-log-detail').length,
+    1,
+  )
+
+  const failedRows = renderer.root.findAll(
+    (node) => node.props.className === 'wsl-log-row' && node.props['data-failed'] === 'true',
+  )
+  assert.equal(failedRows.length, 1, 'only the failed record is tinted')
 })
