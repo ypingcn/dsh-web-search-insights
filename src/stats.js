@@ -192,6 +192,135 @@ const DAY_OPTIONS = { year: 'numeric', month: '2-digit', day: '2-digit' }
 const TERM_SPLIT =
   /[\s,，。、;；:：/|·\-—–_"'“”‘’()（）\[\]{}<>《》!?！？]+/u
 
+/** CJK code points that benefit from word segmentation instead of whitespace splitting. */
+const CJK_PATTERN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
+
+/** Common Chinese function words that add no signal to a keyword ranking. */
+/** @type {Set<string>} */
+const CJK_STOPWORDS = new Set([
+  '一个',
+  '一些',
+  '一种',
+  '一直',
+  '什么',
+  '今天',
+  '今年',
+  '他们',
+  '你们',
+  '其中',
+  '哪些',
+  '哪个',
+  '多少',
+  '如何',
+  '如果',
+  '对于',
+  '已经',
+  '怎么',
+  '怎样',
+  '所以',
+  '所有',
+  '这个',
+  '这些',
+  '这样',
+  '这种',
+  '那个',
+  '那些',
+  '那样',
+  '那种',
+  '那么',
+  '还是',
+  '通过',
+  '非常',
+  '需要',
+  '为什么',
+  '以及',
+  '但是',
+  '而且',
+  '关于',
+  '可以',
+  '可能',
+  '因为',
+  '或者',
+  '我们',
+  '是否',
+  '比较',
+  '目前',
+  '现在',
+  '相关',
+  '基于',
+  '使用',
+  '进行',
+  '没有',
+  '自己',
+  '大家',
+  '时候',
+  '很多',
+  '更多',
+])
+
+/** Single CJK characters that should never be merged into a word. */
+/** @type {Set<string>} */
+const CJK_SINGLE_STOPWORDS = new Set([
+  '的',
+  '了',
+  '和',
+  '是',
+  '在',
+  '有',
+  '与',
+  '及',
+  '或',
+  '等',
+  '就',
+  '都',
+  '而',
+  '也',
+  '很',
+  '把',
+  '被',
+  '让',
+  '向',
+  '从',
+  '对',
+  '为',
+  '以',
+  '于',
+  '中',
+  '上',
+  '下',
+  '个',
+  '这',
+  '那',
+  '哪',
+  '什',
+  '么',
+  '吗',
+  '呢',
+  '吧',
+  '啊',
+  '我',
+  '你',
+  '他',
+  '她',
+  '它',
+  '们',
+  '不',
+  '没',
+  '会',
+  '能',
+  '要',
+  '可',
+  '请',
+  '并',
+  '其',
+  '之',
+  '此',
+])
+
+/** Lazily built word segmenter; null when the runtime lacks Intl.Segmenter. */
+/** @type {Intl.Segmenter | null | undefined} */
+let wordSegmenter
+
 /** Very common English words that add no signal to a keyword ranking. */
 /** @type {Set<string>} */
 const STOPWORDS = new Set([
@@ -346,10 +475,81 @@ export function normalizeQuery(value) {
 }
 
 /**
+ * Append one normalized term when it carries signal.
+ *
+ * @param {string} raw - candidate term.
+ * @param {string[]} terms - output list.
+ * @returns {void}
+ */
+function addTerm(raw, terms) {
+  const term = raw.normalize('NFKC').toLowerCase()
+  if (term.length < 2) return
+  if (STOPWORDS.has(term) || CJK_STOPWORDS.has(term)) return
+  terms.push(term)
+}
+
+/** Return a lazily created Chinese word segmenter, or null when unavailable. */
+function cjkSegmenter() {
+  if (wordSegmenter !== undefined) return wordSegmenter
+  try {
+    wordSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh-Hans', { granularity: 'word' }) : null
+  } catch {
+    wordSegmenter = null
+  }
+  return wordSegmenter
+}
+
+/**
+ * Segment one CJK-containing run into words.
+ *
+ * ICU dictionaries sometimes return two single-character words for a common
+ * two-character term ("插" + "件"), so adjacent singleton CJK characters are
+ * merged when neither is a function character. This keeps "插件开发" usable
+ * without turning every character into a token.
+ *
+ * @param {string} raw - one punctuation/whitespace-delimited run.
+ * @param {string[]} terms - output list.
+ * @returns {void}
+ */
+function addCjkTerms(raw, terms) {
+  const segmenter = cjkSegmenter()
+  if (segmenter === null) {
+    addTerm(raw, terms)
+    return
+  }
+  /** @type {Array<{ text: string, wordLike: boolean }>} */
+  const parts = []
+  for (const part of segmenter.segment(raw)) {
+    parts.push({ text: part.segment, wordLike: part.isWordLike !== false })
+  }
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
+    if (!part.wordLike) continue
+    const next = parts[index + 1]
+    if (
+      part.text.length === 1 &&
+      CJK_PATTERN.test(part.text) &&
+      !CJK_SINGLE_STOPWORDS.has(part.text) &&
+      next !== undefined &&
+      next.wordLike &&
+      next.text.length === 1 &&
+      CJK_PATTERN.test(next.text) &&
+      !CJK_SINGLE_STOPWORDS.has(next.text)
+    ) {
+      addTerm(part.text + next.text, terms)
+      index += 1
+      continue
+    }
+    addTerm(part.text, terms)
+  }
+}
+
+/**
  * Split a normalized query into simple terms.
  *
- * This is deliberately not a Chinese tokenizer: continuous CJK text stays one
- * term, which the panel explains in its help text.
+ * Latin text keeps the whitespace/punctuation split. Runs containing CJK use
+ * Intl.Segmenter so Chinese phrases become words instead of one long term;
+ * runtimes without Intl.Segmenter fall back to the old whole-run behaviour.
  *
  * @param {string} query - normalized query text.
  * @returns {string[]} lowercase terms, in order, duplicates preserved.
@@ -358,10 +558,9 @@ export function splitTerms(query) {
   /** @type {string[]} */
   const terms = []
   for (const raw of query.split(TERM_SPLIT)) {
-    const term = raw.normalize('NFKC').toLowerCase()
-    if (term.length < 2) continue
-    if (STOPWORDS.has(term)) continue
-    terms.push(term)
+    if (raw === '') continue
+    if (CJK_PATTERN.test(raw)) addCjkTerms(raw, terms)
+    else addTerm(raw, terms)
   }
   return terms
 }

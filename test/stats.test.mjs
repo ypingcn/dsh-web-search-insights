@@ -169,6 +169,11 @@ assert.deepEqual(shanghai.keywords.terms.items, [
 ])
 assert.equal(shanghai.keywords.terms.total, 5)
 
+// --- Chinese terms are segmented into words instead of whole runs ---
+assert.deepEqual(splitTerms('人工智能发展趋势 2026'), ['人工', '智能', '发展', '趋势', '2026'])
+assert.deepEqual(splitTerms('DeepSeek Harness 插件开发'), ['deepseek', 'harness', '插件', '开发'])
+assert.deepEqual(splitTerms('什么是自然语言处理'), ['自然', '语言', '处理'])
+
 // --- Distinct-key cap folds extra keys into `overflow` occurrences ---
 const capped = await aggregateLogs([logFile, rotatedFile], {
   days: 7,
