@@ -283,6 +283,44 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   await rm(rotated)
 }
 
+// Page one is served from the tail once the total is cached; a large file
+// crosses several 64 KiB chunks and carries multi-byte CJK text.
+{
+  const tailFile = join(tmpDir, 'tail.jsonl')
+  const tailRecords = []
+  for (let index = 0; index < 500; index += 1) {
+    tailRecords.push({
+      v: 1,
+      ts: new Date(Date.UTC(2026, 0, 2, 0, 0, index)).toISOString(),
+      tool: 'web_search',
+      callId: 'tail-' + index,
+      queries: ['中文查询 ' + index + ' with some padding text to cross chunk boundaries'],
+      ok: true,
+      sources: [{ url: 'https://example.com/' + index, title: '标题 ' + index }],
+    })
+  }
+  await writeFile(tailFile, jsonl(tailRecords))
+  installLogBrowserRoute(fakeCtx, () => tailFile)
+  const first = await get({ limit: 10 })
+  assert.equal(first.payload.value.total, 500)
+  assert.deepEqual(
+    first.payload.value.records.map((record) => record.callId),
+    tailRecords.slice(-10).reverse().map((record) => record.callId),
+  )
+  const second = await get({ limit: 10 })
+  assert.equal(second.payload.value.total, 500)
+  assert.deepEqual(second.payload.value.records, first.payload.value.records, 'tail read matches the forward scan')
+  await writeFile(
+    tailFile,
+    jsonl([{ v: 1, ts: '2026-01-02T01:00:00.000Z', tool: 'web_search', callId: 'tail-new', queries: ['new'], ok: true }]),
+    { flag: 'a' },
+  )
+  const appended = await get({ limit: 10 })
+  assert.equal(appended.payload.value.total, 501, 'an append invalidates the cached total')
+  assert.equal(appended.payload.value.records[0].callId, 'tail-new')
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
 // Malformed percent encoding follows URLSearchParams replacement behaviour
 // instead of throwing out of the route handler.
 {

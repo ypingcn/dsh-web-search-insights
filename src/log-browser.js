@@ -12,6 +12,7 @@
  * @module dsh-web-search-insights/log-browser
  */
 import { createReadStream } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { getErrorCode, getRouteRejection } from './quick-search.js'
 import { dayFormatter, listLogFiles, resolveTimeZone } from './stats.js'
@@ -24,6 +25,22 @@ export const LOG_BROWSER_PATH = '/api/dsh-web-search-insights/logs'
 const DEFAULT_LIMIT = 50
 /** Hard cap on records returned in one response. */
 const MAX_LIMIT = 500
+
+/** Bytes read per backward chunk when tailing the newest page. */
+const TAIL_CHUNK_BYTES = 64 * 1024
+
+/** Largest newest-first offset kept in memory for a single-pass page read. */
+const MAX_RETAINED_RECORDS = 100_000
+
+/** Total-count cache lifetime for an unchanged file signature. */
+const TOTAL_CACHE_TTL_MS = 30_000
+
+/** Total-count cache entries kept before evicting the oldest. */
+const TOTAL_CACHE_MAX_ENTRIES = 16
+
+/** Newest-first total counts keyed by filters and file signature. */
+/** @type {Map<string, { at: number, total: number }>} */
+const totalCache = new Map()
 
 /** Tools accepted by the `tool` filter. */
 const FILTER_TOOLS = new Set(['web_search', 'web_fetch'])
@@ -203,32 +220,214 @@ async function scanLogFile(file, visit) {
 }
 
 /**
- * Count matching records, then retain only the requested newest-first page.
- * The log is append-only, so ordinal ranges avoid buffering the full history.
+ * Stable identity for the filter fields that affect matching.
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @returns {string}
+ */
+function filterKey(filter) {
+  return [
+    filter.q,
+    filter.tool,
+    filter.status,
+    filter.from,
+    filter.to,
+    filter.host,
+    filter.timeZone,
+  ].join('\u0000')
+}
+
+/**
+ * Signature of the current file set, used to validate the total-count cache.
+ * @param {string[]} files
+ * @returns {Promise<string>}
+ */
+async function fileSignature(files) {
+  /** @type {string[]} */
+  const parts = [String(files.length)]
+  for (const file of files) {
+    try {
+      const info = await stat(file)
+      parts.push(file + ':' + info.size + ':' + info.mtimeMs + ':' + (info.ino ?? 0))
+    } catch {
+      parts.push(file + ':missing')
+    }
+  }
+  return parts.join('|')
+}
+
+/**
+ * Parse one JSONL line into a record, ignoring malformed lines.
+ * @param {string} line
+ * @returns {Record<string, any> | undefined}
+ */
+function parseRecord(line) {
+  const trimmed = line.trim()
+  if (trimmed === '') return undefined
+  try {
+    const record = JSON.parse(trimmed)
+    return record !== null && typeof record === 'object' && !Array.isArray(record) ? record : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read one file backwards, newest line first.
  *
- * @param {string} file - absolute active JSONL path.
- * @param {ReturnType<typeof buildFilter>} filter - normalized filters.
- * @param {number} offset - records to skip from the newest end.
- * @param {number} limit - records to return.
+ * Chunks are split on raw newline bytes so a multi-byte UTF-8 character split
+ * across a chunk boundary is never decoded in isolation. A prefix that starts
+ * mid-line is carried to the next (earlier) chunk.
+ *
+ * @param {string} file
+ * @param {(record: Record<string, any>) => boolean | void} visit
+ * @returns {Promise<boolean>} false when `visit` stopped the read.
+ */
+async function scanTailFile(file, visit) {
+  let info
+  try {
+    info = await stat(file)
+  } catch {
+    return true
+  }
+  if (!info.isFile() || info.size === 0) return true
+
+  let position = info.size
+  let carry = Buffer.alloc(0)
+  const handle = await open(file, 'r')
+  try {
+    while (position > 0) {
+      const start = Math.max(0, position - TAIL_CHUNK_BYTES)
+      const length = position - start
+      const buffer = Buffer.allocUnsafe(length)
+      let read = 0
+      while (read < length) {
+        const { bytesRead } = await handle.read(buffer, read, length - read, start + read)
+        if (bytesRead === 0) break
+        read += bytesRead
+      }
+      const combined =
+        carry.length === 0
+          ? buffer.subarray(0, read)
+          : Buffer.concat([buffer.subarray(0, read), carry])
+      const firstNewline = combined.indexOf(0x0a)
+      let nextCarry
+      let body
+      if (firstNewline === -1) {
+        nextCarry = combined
+        body = Buffer.alloc(0)
+      } else {
+        nextCarry = combined.subarray(0, firstNewline)
+        body = combined.subarray(firstNewline + 1)
+      }
+      // `body` ends with the line completed by the later chunk's carry.
+      const lines = body.length === 0 ? [] : body.toString('utf8').split('\n')
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const record = parseRecord(lines[index])
+        if (record !== undefined && visit(record) === false) return false
+      }
+      carry = nextCarry
+      position = start
+    }
+    if (carry.length > 0) {
+      const record = parseRecord(carry.toString('utf8'))
+      if (record !== undefined) visit(record)
+    }
+    return true
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Read the newest page by tailing files from the newest one.
+ * Only used when a fresh total count is cached for the same signature.
+ *
+ * @param {string[]} files
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @param {number} limit
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+async function readNewestPage(files, filter, limit) {
+  if (limit <= 0) return []
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  for (let index = files.length - 1; index >= 0; index -= 1) {
+    const completed = await scanTailFile(files[index], (record) => {
+      if (!recordMatches(record, filter)) return true
+      records.push(record)
+      return records.length < limit
+    })
+    if (!completed) break
+  }
+  return records
+}
+
+/**
+ * One forward pass: count all matches and retain the last `offset + limit`
+ * records in a ring buffer, then slice out the requested page.
+ *
+ * @param {string[]} files
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @param {number} offset
+ * @param {number} limit
  * @returns {Promise<{ records: any[], total: number }>}
  */
-async function readLogPage(file, filter, offset, limit) {
-  const files = await listLogFiles(file)
+async function scanPage(files, filter, offset, limit) {
+  const retain = Math.max(0, offset + limit)
+  if (retain > MAX_RETAINED_RECORDS) return scanPageTwoPass(files, filter, offset, limit)
+
   let total = 0
-  for (const current of files) {
-    await scanLogFile(current, (record) => {
-      if (recordMatches(record, filter)) total += 1
+  /** @type {Array<Record<string, any>>} */
+  const ring = retain > 0 ? new Array(retain) : []
+  for (const file of files) {
+    await scanLogFile(file, (record) => {
+      if (!recordMatches(record, filter)) return
+      total += 1
+      if (retain > 0) ring[(total - 1) % retain] = record
     })
   }
 
+  const count = Math.min(total, retain)
+  const start = retain > 0 && total > retain ? total % retain : 0
+  /** @type {Array<Record<string, any>>} */
+  const kept = []
+  for (let index = 0; index < count; index += 1) kept.push(ring[(start + index) % retain])
+
+  const end = Math.max(0, total - offset)
+  const pageStart = Math.max(0, end - limit)
+  const keptStart = total - count
+  const from = Math.max(0, pageStart - keptStart)
+  const to = Math.max(0, Math.min(count, end - keptStart))
+  const records = kept.slice(from, to)
+  records.reverse()
+  return { records, total }
+}
+
+/**
+ * Correctness fallback for an offset too large to buffer. This path scans
+ * twice; the normal UI range stays on the single-pass ring buffer.
+ *
+ * @param {string[]} files
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @param {number} offset
+ * @param {number} limit
+ * @returns {Promise<{ records: any[], total: number }>}
+ */
+async function scanPageTwoPass(files, filter, offset, limit) {
+  let total = 0
+  for (const file of files) {
+    await scanLogFile(file, (record) => {
+      if (recordMatches(record, filter)) total += 1
+    })
+  }
   const end = Math.max(0, total - offset)
   const start = Math.max(0, end - limit)
   /** @type {Array<Record<string, any>>} */
   const records = []
   let index = 0
-  for (const current of files) {
+  for (const file of files) {
     if (index >= end) break
-    await scanLogFile(current, (record) => {
+    await scanLogFile(file, (record) => {
       if (index >= end) return false
       if (!recordMatches(record, filter)) return
       if (index >= start) records.push(record)
@@ -238,6 +437,55 @@ async function readLogPage(file, filter, offset, limit) {
   }
   records.reverse()
   return { records, total }
+}
+
+/**
+ * Remember a total count for an unchanged file signature.
+ * @param {string} key
+ * @param {number} total
+ * @returns {void}
+ */
+function rememberTotal(key, total) {
+  totalCache.set(key, { at: Date.now(), total })
+  while (totalCache.size > TOTAL_CACHE_MAX_ENTRIES) {
+    const oldest = totalCache.keys().next().value
+    if (oldest !== undefined) totalCache.delete(oldest)
+  }
+}
+
+/**
+ * Read one newest-first page.
+ *
+ * The first request for a file signature does one forward pass. When that
+ * count is still cached, page one is served by tailing the newest files
+ * instead of reading the whole history again.
+ *
+ * @param {string} file - absolute active JSONL path.
+ * @param {ReturnType<typeof buildFilter>} filter - normalized filters.
+ * @param {number} offset - records to skip from the newest end.
+ * @param {number} limit - records to return.
+ * @returns {Promise<{ records: any[], total: number }>}
+ */
+async function readLogPage(file, filter, offset, limit) {
+  const files = await listLogFiles(file)
+  const signature = await fileSignature(files)
+  const key = filterKey(filter) + '|' + signature
+  const cached = totalCache.get(key)
+  const fresh = cached !== undefined && Date.now() - cached.at < TOTAL_CACHE_TTL_MS
+
+  if (offset === 0 && fresh) {
+    try {
+      const records = await readNewestPage(files, filter, limit)
+      return { records, total: cached.total }
+    } catch {
+      // A rotation between the signature check and the tail read falls back
+      // to the forward pass below.
+    }
+  }
+
+  const result = await scanPage(files, filter, offset, limit)
+  rememberTotal(key, result.total)
+  return result
 }
 
 /**

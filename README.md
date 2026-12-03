@@ -85,7 +85,7 @@ dsh plugin --profile web add link:/path/to/dsh-web-search-insights
 - **筛选维度**：关键词（匹配搜索词、URL、来源标题与错误信息）、工具（`web_search` / `web_fetch`）、结果（成功 / 失败）、起止日期、来源域名；
 - **域名匹配**：忽略 `www.` 与大小写；输入父域名时同时匹配其子域（`example.com` 命中 `docs.example.com`），只按点号边界匹配，不会误命中 `notexample.com`；
 - **日期**：按请求的 `tz`（IANA 时区）分日，`from` / `to` 均为包含端点的闭区间；起止日期写反时自动交换；
-- **分页**：`offset` / `limit` 从最新记录倒序读取，`limit` 上限 500；
+- **分页**：`offset` / `limit` 从最新记录倒序读取，`limit` 上限 500；首次读取按文件签名做一次正向扫描并缓存总数，之后首页从文件尾部倒读，避免每次翻页都重复扫描全量日志；
 - **导出**：设置 `format=csv` 或 `format=json` 时服务端流式输出全部匹配记录（按时间正序），不会一次性载入整个日志；CSV 带 UTF-8 BOM、按 RFC 4180 转义，并对以 `= + - @` 开头的单元格做公式注入防护；JSON 保留完整嵌套结构；
 - **统计快照**：统计路由加 `format=json` 会直接下载当前窗口的统计结果（不含路由外壳），可用于归档或对比。
 
