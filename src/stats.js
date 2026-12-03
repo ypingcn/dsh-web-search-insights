@@ -117,6 +117,7 @@ const CACHE_MAX_ENTRIES = 8
 /** Fully normalized input to the wire-payload shaper. */
 /**
  * @typedef {object} AggregateInput
+ * @property {string} keywordFilter
  * @property {string} timeZone
  * @property {string} from
  * @property {string} to
@@ -162,6 +163,7 @@ const CACHE_MAX_ENTRIES = 8
 /** Statistics payload returned by the host route. */
 /**
  * @typedef {object} AggregateResult
+ * @property {string} keywordFilter
  * @property {string} timeZone
  * @property {string} from
  * @property {string} to
@@ -635,23 +637,32 @@ function addKeyword(map, key, text, weight, state) {
  *
  * `overflow` counts occurrences whose key was dropped once the distinct-key
  * cap was reached; `distinct` stays the number of keys actually retained, so
- * the panel never implies knowledge it does not have.
+ * the panel never implies knowledge it does not have. A non-empty filter is
+ * applied to the full retained map before ranking, so a keyword outside the
+ * global top N is still reachable through search.
  *
  * @param {Map<string, KeywordEntry>} map
  * @param {number} total
  * @param {number} overflow
  * @param {number} top
+ * @param {string} [filter] - lower-cased substring filter.
  * @returns {KeywordRanking}
  */
-function rankKeywords(map, total, overflow, top) {
-  const items = [...map.values()]
+function rankKeywords(map, total, overflow, top, filter = '') {
+  const entries =
+    filter === ''
+      ? [...map.values()]
+      : [...map.values()].filter((entry) => entry.text.toLowerCase().includes(filter))
+  const items = entries
     .sort(
       (left, right) =>
         right.count - left.count ||
         (left.text < right.text ? -1 : left.text > right.text ? 1 : 0),
     )
     .slice(0, top)
-  return { total, distinct: map.size, overflow, items }
+  const filteredTotal =
+    filter === '' ? total : entries.reduce((sum, entry) => sum + entry.count, 0)
+  return { total: filteredTotal, distinct: entries.length, overflow, items }
 }
 
 /**
@@ -783,17 +794,30 @@ async function scanFile(file, state) {
 }
 
 /**
+ * Normalize a keyword filter from a route parameter.
+ *
+ * @param {unknown} value
+ * @returns {string} trimmed, lower-cased filter capped at 200 characters.
+ */
+export function normalizeKeywordFilter(value) {
+  if (typeof value !== 'string') return ''
+  return value.trim().toLowerCase().slice(0, 200)
+}
+
+/**
  * Fold every log file into the statistics payload.
  *
  * @param {string[]} files - log paths, oldest first.
- * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number }} [options] -
- *   window, timezone, clock, and the distinct-key cap (tests lower it).
+ * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number, keywordFilter?: string }} [options] -
+ *   window, timezone, clock, distinct-key cap (tests lower it), and an optional
+ *   keyword filter applied to the full retained keyword table.
  * @returns {Promise<ReturnType<typeof shapeResult>>} statistics payload.
  */
 export async function aggregateLogs(files, options = {}) {
   const days = clampDays(options.days ?? STATS_DEFAULT_DAYS)
   const timeZone = resolveTimeZone(options.timeZone)
   const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
+  const keywordFilter = normalizeKeywordFilter(options.keywordFilter)
   const maxKeywords =
     typeof options.maxKeywords === 'number' &&
     Number.isInteger(options.maxKeywords) &&
@@ -852,6 +876,7 @@ export async function aggregateLogs(files, options = {}) {
   }
 
   return shapeResult({
+    keywordFilter,
     timeZone,
     from: labels[0],
     to: labels[labels.length - 1],
@@ -901,6 +926,7 @@ function rankCounts(map, limit) {
 /** @param {AggregateInput} result @returns {AggregateResult} */
 function shapeResult(result) {
   return {
+    keywordFilter: result.keywordFilter,
     timeZone: result.timeZone,
     from: result.from,
     to: result.to,
@@ -934,8 +960,15 @@ function shapeResult(result) {
         result.queryTotal,
         result.queryState.overflow,
         STATS_TOP_KEYWORDS,
+        result.keywordFilter,
       ),
-      terms: rankKeywords(result.termMap, result.termTotal, result.termState.overflow, STATS_TOP_KEYWORDS),
+      terms: rankKeywords(
+        result.termMap,
+        result.termTotal,
+        result.termState.overflow,
+        STATS_TOP_KEYWORDS,
+        result.keywordFilter,
+      ),
     },
     fetch: {
       calls: result.fetchCalls,
@@ -1064,6 +1097,7 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
   try {
     const days = clampDays(paramOf(request, 'days') || undefined)
     const timeZone = resolveTimeZone(paramOf(request, 'tz'))
+    const keywordFilter = normalizeKeywordFilter(paramOf(request, 'q'))
     const refresh = paramOf(request, 'refresh') === '1'
     const format = paramOf(request, 'format').trim()
     if (format !== '' && format !== 'json') {
@@ -1075,13 +1109,13 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     }
     const files = await listLogFiles(getFile())
     const signature = await signatureOf(files)
-    const key = `${days}|${timeZone}|${signature}`
+    const key = `${days}|${timeZone}|${keywordFilter}|${signature}`
     const hit = cache.get(key)
     let value
     if (!refresh && hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) {
       value = hit.value
     } else {
-      value = await aggregateLogs(files, { days, timeZone })
+      value = await aggregateLogs(files, { days, timeZone, keywordFilter })
       remember(key, value)
     }
     if (format === 'json') {

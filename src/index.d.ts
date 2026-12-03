@@ -220,6 +220,8 @@ export interface SearchStatsFetch {
 
 /** Aggregated search usage returned by the stats route. */
 export interface SearchStats {
+  /** Lower-cased substring applied to the full keyword table, or ''. */
+  keywordFilter: string
   timeZone: string
   from: string
   to: string
@@ -249,9 +251,17 @@ export declare const STATS_PATH: '/api/dsh-web-search-insights/stats'
 
 export declare function listLogFiles(activeFile: string): Promise<string[]>
 
+export declare function normalizeKeywordFilter(value: unknown): string
+
 export declare function aggregateLogs(
   files: string[],
-  options?: { days?: number; timeZone?: string; now?: number; maxKeywords?: number },
+  options?: {
+    days?: number
+    timeZone?: string
+    now?: number
+    maxKeywords?: number
+    keywordFilter?: string
+  },
 ): Promise<SearchStats>
 
 export declare function installStatsRoute(

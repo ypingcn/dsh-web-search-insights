@@ -174,6 +174,39 @@ assert.deepEqual(splitTerms('人工智能发展趋势 2026'), ['人工', '智能
 assert.deepEqual(splitTerms('DeepSeek Harness 插件开发'), ['deepseek', 'harness', '插件', '开发'])
 assert.deepEqual(splitTerms('什么是自然语言处理'), ['自然', '语言', '处理'])
 
+// --- Keyword search covers the full retained table, not only the global top N ---
+{
+  const filterFile = join(tmpDir, 'keyword-filter.jsonl')
+  const filterRecords = []
+  for (let index = 0; index < 60; index += 1) {
+    const suffix = String(index).padStart(2, '0')
+    filterRecords.push(
+      search(`2026-01-02T00:${suffix}:00.000Z`, [`topic-${suffix}`], { sessionId: 'filter-session' }),
+    )
+  }
+  filterRecords.push(
+    search('2026-01-02T01:00:00.000Z', ['zz-target-keyword'], { sessionId: 'filter-session' }),
+  )
+  await writeFile(filterFile, jsonl(filterRecords))
+  const unfiltered = await aggregateLogs([filterFile], { days: 7, timeZone: 'UTC', now })
+  assert.equal(unfiltered.keywords.queries.items.length, 50)
+  assert.equal(
+    unfiltered.keywords.queries.items.some((item) => item.text === 'zz-target-keyword'),
+    false,
+    'the target sits outside the global top 50',
+  )
+  const filtered = await aggregateLogs([filterFile], {
+    days: 7,
+    timeZone: 'UTC',
+    now,
+    keywordFilter: 'ZZ-TARGET',
+  })
+  assert.equal(filtered.keywordFilter, 'zz-target')
+  assert.deepEqual(filtered.keywords.queries.items, [{ text: 'zz-target-keyword', count: 1 }])
+  assert.equal(filtered.keywords.queries.total, 1)
+  assert.equal(filtered.keywords.queries.distinct, 1)
+}
+
 // --- Distinct-key cap folds extra keys into `overflow` occurrences ---
 const capped = await aggregateLogs([logFile, rotatedFile], {
   days: 7,
@@ -408,6 +441,15 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   const { status, payload } = await get({ days: 0 })
   assert.equal(status, 200)
   assert.equal(payload.value.daily.length, 30)
+}
+
+// The keyword filter is applied to the full table before Top N truncation.
+{
+  const { status, payload } = await get({ rawQuery: `?days=7&q=${encodeURIComponent('ROUTE B')}` })
+  assert.equal(status, 200)
+  assert.equal(payload.value.keywordFilter, 'route b')
+  assert.deepEqual(payload.value.keywords.queries.items, [{ text: 'Route B', count: 1 }])
+  assert.equal(payload.value.totals.calls, 3, 'totals stay unfiltered')
 }
 
 {
