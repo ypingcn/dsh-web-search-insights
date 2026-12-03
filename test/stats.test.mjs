@@ -52,8 +52,18 @@ await writeFile(
       search('2026-01-01T15:30:00.000Z', ['Alpha', 'alpha beta'], {
         sessionId: 's1',
         sourceCount: 3,
+        durationMs: 100,
+        sources: [
+          { url: 'https://example.com/a', title: 'Example' },
+          { url: 'https://docs.example.org/b', title: 'Docs' },
+        ],
       }),
-      search('2026-01-01T16:30:00.000Z', ['Alpha'], { sessionId: 's1', sourceCount: 2 }),
+      search('2026-01-01T16:30:00.000Z', ['Alpha'], {
+        sessionId: 's1',
+        sourceCount: 2,
+        durationMs: 5000,
+        truncated: true,
+      }),
       {
         v: 1,
         ts: '2026-01-02T01:00:00.000Z',
@@ -71,6 +81,7 @@ await writeFile(
         callId: 'fetch',
         url: 'https://example.test/',
         ok: true,
+        durationMs: 200,
       },
       'not json',
       '',
@@ -234,6 +245,28 @@ assert.equal(shanghai.fetch.failedCalls, 0)
 assert.equal(shanghai.fetch.statuses.length, 1)
 assert.equal(shanghai.fetch.statuses[0].status, 'unknown')
 assert.equal(shanghai.totals.calls, 4, 'search calls stay search-only')
+
+// --- Quality funnel: search -> returned sources -> fetch -> success ---
+assert.deepEqual(shanghai.quality.funnel, {
+  searches: 4,
+  sources: 6,
+  fetches: 1,
+  fetchSucceeded: 1,
+})
+assert.equal(shanghai.quality.avgSourcesPerSearch, 1.5)
+assert.equal(shanghai.quality.searchTruncatedCalls, 1)
+assert.equal(shanghai.quality.searchTruncatedRate, 0.25)
+assert.equal(shanghai.quality.fetchCoverage, 0.25)
+assert.equal(shanghai.quality.fetchSuccessRate, 1)
+assert.deepEqual(
+  Object.fromEntries(shanghai.quality.sourceHosts.map((entry) => [entry.host, entry.count])),
+  { 'example.com': 1, 'docs.example.org': 1 },
+)
+assert.equal(shanghai.quality.duration.samples, 3)
+assert.equal(shanghai.quality.duration.avg, 1767)
+assert.equal(shanghai.quality.duration.p50, 200)
+assert.equal(shanghai.quality.duration.p95, 5000)
+assert.equal(shanghai.quality.duration.slowCalls, 1)
 
 // --- web_fetch metrics: outcomes, statuses, hosts, and error codes ---
 const fetchFile = join(tmpDir, 'fetch.jsonl')

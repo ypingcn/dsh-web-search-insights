@@ -436,8 +436,8 @@ assert.equal(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tab"/g) ?? []).length,
-  5,
-  'the view switcher exposes the search, keyword, cloud, fetch, and log tabs',
+  6,
+  'the view switcher exposes the search, keyword, cloud, fetch, quality, and log tabs',
 )
 assert.match(
   statsReadyText,
@@ -451,7 +451,7 @@ assert.match(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tabpanel"/g) ?? []).length,
-  5,
+  6,
   'every view renders as a tab panel',
 )
 assert.match(

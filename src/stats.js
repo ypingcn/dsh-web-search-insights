@@ -48,6 +48,12 @@ export const STATS_TOP_HOSTS = 20
 /** Fetch error codes returned in the ranking. */
 export const STATS_TOP_ERRORS = 10
 
+/** Source hosts returned in the quality ranking. */
+export const STATS_TOP_SOURCE_HOSTS = 20
+
+/** Calls at or above this duration count as slow in the quality block. */
+export const STATS_SLOW_CALL_MS = 3_000
+
 /** Result cache lifetime; a manual refresh bypasses it. */
 const CACHE_TTL_MS = 60_000
 
@@ -112,6 +118,9 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchStatuses
  * @property {Map<string, number>} fetchHosts
  * @property {Map<string, number>} fetchErrors
+ * @property {number} searchTruncated
+ * @property {Map<string, number>} sourceHosts
+ * @property {number[]} durations
  */
 
 /** Fully normalized input to the wire-payload shaper. */
@@ -144,6 +153,9 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchStatuses
  * @property {Map<string, number>} fetchHosts
  * @property {Map<string, number>} fetchErrors
+ * @property {number} searchTruncated
+ * @property {Map<string, number>} sourceHosts
+ * @property {number[]} durations
  */
 
 /** One top-N keyword distribution. */
@@ -184,6 +196,23 @@ const CACHE_MAX_ENTRIES = 8
  *   errors: Array<{ code: string, count: number }>,
  *   coverage: { matchedRecords: number, earliestDay?: string },
  * }} fetch
+ * @property {{
+ *   funnel: { searches: number, sources: number, fetches: number, fetchSucceeded: number },
+ *   avgSourcesPerSearch: number,
+ *   searchTruncatedCalls: number,
+ *   searchTruncatedRate: number,
+ *   fetchCoverage: number,
+ *   fetchSuccessRate: number,
+ *   sourceHosts: Array<{ host: string, count: number }>,
+ *   duration: {
+ *     samples: number,
+ *     avg: number,
+ *     p50: number,
+ *     p95: number,
+ *     slowCalls: number,
+ *     thresholdMs: number,
+ *   },
+ * }} quality
  */
 
 /** Date fields used for the `YYYY-MM-DD` day key. */
@@ -686,6 +715,9 @@ function foldFetch(record, state) {
   state.fetchCalls += 1
   if (record.ok === false) state.fetchFailed += 1
   if (record.truncated === true) state.fetchTruncated += 1
+  if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
+    state.durations.push(record.durationMs)
+  }
 
   const status = Number.isFinite(record.statusCode)
     ? String(record.statusCode)
@@ -760,6 +792,10 @@ async function scanFile(file, state) {
         state.totals.sessions.add(record.sessionId)
         state.daySessions.get(day)?.add(record.sessionId)
       }
+      if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
+        state.durations.push(record.durationMs)
+      }
+      if (record.truncated === true) state.searchTruncated += 1
       if (record.ok === false) {
         bucket.failedCalls += 1
         state.totals.failedCalls += 1
@@ -784,6 +820,14 @@ async function scanFile(file, state) {
       bucket.sources += sources
       state.totals.queries += queries.length
       state.totals.sources += sources
+
+      if (Array.isArray(record.sources)) {
+        for (const source of record.sources) {
+          if (source === null || typeof source !== 'object' || typeof source.url !== 'string') continue
+          const host = hostOfUrl(source.url)
+          if (host !== '') state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + 1)
+        }
+      }
 
       for (const text of queries) {
         addKeyword(state.queryMap, text.toLowerCase(), text, 1, state.queryState)
@@ -863,6 +907,9 @@ export async function aggregateLogs(files, options = {}) {
     fetchStatuses: new Map(),
     fetchHosts: new Map(),
     fetchErrors: new Map(),
+    searchTruncated: 0,
+    sourceHosts: new Map(),
+    durations: [],
   }
 
   for (const file of files) await scanFile(file, state)
@@ -907,6 +954,9 @@ export async function aggregateLogs(files, options = {}) {
     fetchStatuses: state.fetchStatuses,
     fetchHosts: state.fetchHosts,
     fetchErrors: state.fetchErrors,
+    searchTruncated: state.searchTruncated,
+    sourceHosts: state.sourceHosts,
+    durations: state.durations,
   })
 }
 
@@ -925,6 +975,30 @@ function rankCounts(map, limit) {
       )
     })
     .slice(0, limit)
+}
+
+/**
+ * Summarize call durations without retaining the raw sample list.
+ *
+ * @param {number[]} values
+ * @returns {{ samples: number, avg: number, p50: number, p95: number, slowCalls: number, thresholdMs: number }}
+ */
+function durationSummary(values) {
+  if (values.length === 0) {
+    return { samples: 0, avg: 0, p50: 0, p95: 0, slowCalls: 0, thresholdMs: STATS_SLOW_CALL_MS }
+  }
+  const sorted = [...values].sort((left, right) => left - right)
+  const at = (/** @type {number} */ ratio) =>
+    sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * ratio))]
+  const total = sorted.reduce((sum, value) => sum + value, 0)
+  return {
+    samples: sorted.length,
+    avg: Math.round(total / sorted.length),
+    p50: Math.round(at(0.5)),
+    p95: Math.round(at(0.95)),
+    slowCalls: sorted.filter((value) => value >= STATS_SLOW_CALL_MS).length,
+    thresholdMs: STATS_SLOW_CALL_MS,
+  }
 }
 
 /** @param {AggregateInput} result @returns {AggregateResult} */
@@ -998,6 +1072,27 @@ function shapeResult(result) {
           ? { earliestDay: result.dayOf(new Date(result.fetchEarliestTs)) }
           : {}),
       },
+    },
+    quality: {
+      funnel: {
+        searches: result.totals.calls,
+        sources: result.totals.sources,
+        fetches: result.fetchCalls,
+        fetchSucceeded: result.fetchCalls - result.fetchFailed,
+      },
+      avgSourcesPerSearch:
+        result.totals.calls === 0 ? 0 : result.totals.sources / result.totals.calls,
+      searchTruncatedCalls: result.searchTruncated,
+      searchTruncatedRate:
+        result.totals.calls === 0 ? 0 : result.searchTruncated / result.totals.calls,
+      fetchCoverage: result.totals.calls === 0 ? 0 : result.fetchCalls / result.totals.calls,
+      fetchSuccessRate:
+        result.fetchCalls === 0 ? 0 : (result.fetchCalls - result.fetchFailed) / result.fetchCalls,
+      sourceHosts: rankCounts(result.sourceHosts, STATS_TOP_SOURCE_HOSTS).map(([host, count]) => ({
+        host,
+        count,
+      })),
+      duration: durationSummary(result.durations),
     },
   }
 }

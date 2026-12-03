@@ -263,6 +263,28 @@ export interface SearchStats {
     terms: { total: number; distinct: number; overflow: number; items: SearchStatsKeyword[] }
   }
   fetch: SearchStatsFetch
+  quality: {
+    funnel: {
+      searches: number
+      sources: number
+      fetches: number
+      fetchSucceeded: number
+    }
+    avgSourcesPerSearch: number
+    searchTruncatedCalls: number
+    searchTruncatedRate: number
+    fetchCoverage: number
+    fetchSuccessRate: number
+    sourceHosts: SearchStatsFetchHost[]
+    duration: {
+      samples: number
+      avg: number
+      p50: number
+      p95: number
+      slowCalls: number
+      thresholdMs: number
+    }
+  }
 }
 
 export declare const STATS_PATH: '/api/dsh-web-search-insights/stats'
