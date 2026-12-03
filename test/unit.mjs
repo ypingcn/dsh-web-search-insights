@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, Config, name } from '../src/index.js'
+import { apply, buildRecord, Config, name } from '../src/index.js'
 import { normalizeConfig, readConfigField, snapshotConfig } from '../src/config.js'
 import { JsonlWriter } from '../src/writer.js'
 
@@ -164,6 +164,51 @@ try {
   assert.equal(fetchRecord.sessionId, 'session-1')
   assert.equal(fetchRecord.body, undefined, 'the fetched body is never logged')
   assert.equal(fetchRecord.content, undefined, 'the fetched content is never logged')
+
+  // 3b. Optional timing, turn, limit, and redirect fields are additive.
+  {
+    const timed = buildRecord(
+      { ...searchExec(), arguments: { queries: ['timed'], maxResults: 5 } },
+      successResult,
+      normalizeConfig({}),
+      { durationMs: 42.4, turn: 3 },
+    )
+    assert.equal(timed.durationMs, 42)
+    assert.equal(timed.turn, 3)
+    assert.equal(timed.maxResults, 5)
+
+    const redirected = buildRecord(
+      fetchExec({ arguments: { url: 'https://example.com/old' } }),
+      {
+        isError: false,
+        value: {
+          url: 'https://example.com/new',
+          statusCode: 200,
+          body: { kind: 'text', content: 'ok' },
+          truncated: false,
+        },
+      },
+      normalizeConfig({}),
+    )
+    assert.equal(redirected.url, 'https://example.com/old')
+    assert.equal(redirected.finalUrl, 'https://example.com/new')
+  }
+
+  // 3c. The host observer measures duration and reads the current turn.
+  {
+    const timedFile = join(root, 'timed.jsonl')
+    ctx = createContext()
+    dispose = apply(ctx, { file: timedFile })
+    ctx.emit('session/event', { id: 'session-1' }, { type: 'turn/start', data: { turn: 4 } })
+    ctx.emit('session/event', { id: 'session-1' }, { type: 'tool/call', data: { callId: 'call_1' } })
+    ctx.emit('tools/pre-execute', searchExec(), () => Promise.resolve('allow'))
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    ctx.emit('tools/result', searchExec(), successResult)
+    await dispose()
+    const [timedRecord] = await readRecords(timedFile)
+    assert.equal(timedRecord.turn, 4)
+    assert.ok(timedRecord.durationMs >= 5, 'pre-execute to result time is recorded')
+  }
 
   const fetchErrorFile = join(root, 'fetch-error.jsonl')
   ctx = createContext()

@@ -72,6 +72,9 @@ const CSV_COLUMNS = [
   'error_message',
   'body_kind',
   'content_length',
+  'duration_ms',
+  'turn',
+  'final_url',
 ]
 
 /**
@@ -523,6 +526,7 @@ function recordHostMatches(record, filterHost) {
   /** @type {unknown[]} */
   const urls = []
   if (typeof record.url === 'string') urls.push(record.url)
+  if (typeof record.finalUrl === 'string') urls.push(record.finalUrl)
   if (Array.isArray(record.sources)) {
     for (const source of record.sources) {
       if (source !== null && typeof source === 'object' && typeof source.url === 'string') {
@@ -552,6 +556,7 @@ function recordMatchesKeyword(record, needle) {
     }
   }
   if (typeof record.url === 'string' && record.url.toLowerCase().includes(needle)) return true
+  if (typeof record.finalUrl === 'string' && record.finalUrl.toLowerCase().includes(needle)) return true
   if (typeof record.error?.message === 'string' && record.error.message.toLowerCase().includes(needle)) {
     return true
   }
@@ -695,6 +700,9 @@ function csvRow(record) {
     record.error?.message,
     record.bodyKind,
     Number.isFinite(record.contentLength) ? record.contentLength : '',
+    Number.isFinite(record.durationMs) ? record.durationMs : '',
+    Number.isInteger(record.turn) ? record.turn : '',
+    record.finalUrl,
   ]
   return values.map(csvCell).join(',')
 }

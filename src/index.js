@@ -83,6 +83,70 @@ export function apply(ctx, config) {
     }
   }
   syncProjection()
+
+  /** Start times for observed calls, measured at pre-execute. @type {Map<string, number>} */
+  const startedAt = new Map()
+  /** Turn numbers learned from committed session events. @type {Map<string, number>} */
+  const turnByCall = new Map()
+  /** Latest turn per session, for tool calls whose event omits it. @type {Map<string, number>} */
+  const currentTurn = new Map()
+
+  ctx.on('tools/pre-execute', (/** @type {any} */ exec, /** @type {any} */ next) => {
+    try {
+      if (options.enabled && exec !== null && typeof exec === 'object' && typeof exec.callId === 'string') {
+        if (OBSERVED_TOOLS.has(exec.name)) {
+          startedAt.set(exec.callId, Date.now())
+          if (startedAt.size > 1000) {
+            const oldest = startedAt.keys().next().value
+            if (oldest !== undefined) startedAt.delete(oldest)
+          }
+        }
+      }
+    } catch {
+      /* timing must never affect dispatch */
+    }
+    return typeof next === 'function' ? next() : undefined
+  })
+
+  // Session events give the log a turn number without changing the durable
+  // projection: tool/call is committed before the tool executes, so the map is
+  // ready by the time tools/result runs.
+  ctx.on('session/event', (/** @type {any} */ session, /** @type {any} */ event) => {
+    try {
+      if (event === null || typeof event !== 'object' || event.data === null || typeof event.data !== 'object') {
+        return
+      }
+      const sessionId = typeof session?.id === 'string' ? session.id : ''
+      if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
+        if (sessionId !== '') {
+          currentTurn.set(sessionId, event.data.turn)
+          if (currentTurn.size > 1000) {
+            const oldest = currentTurn.keys().next().value
+            if (oldest !== undefined) currentTurn.delete(oldest)
+          }
+        }
+        return
+      }
+      if (event.type === 'tool/call' && typeof event.data.callId === 'string') {
+        const turn =
+          typeof event.data.turn === 'number'
+            ? event.data.turn
+            : sessionId !== ''
+              ? currentTurn.get(sessionId)
+              : undefined
+        if (typeof turn === 'number') {
+          turnByCall.set(event.data.callId, turn)
+          if (turnByCall.size > 1000) {
+            const oldest = turnByCall.keys().next().value
+            if (oldest !== undefined) turnByCall.delete(oldest)
+          }
+        }
+      }
+    } catch {
+      /* session metadata is an enhancement, never a logging dependency */
+    }
+  })
+
   installQuickSearchRoute(ctx, {}, () => options.enabled)
   installLogBrowserRoute(ctx, () => options.file, () => options.enabled)
   installStatsRoute(ctx, () => options.file, () => options.enabled)
@@ -121,7 +185,18 @@ export function apply(ctx, config) {
     try {
       if (exec === null || typeof exec !== 'object') return
       if (!OBSERVED_TOOLS.has(exec.name)) return
-      const record = buildRecord(exec, result, options)
+      const callId = typeof exec.callId === 'string' ? exec.callId : ''
+      const started = callId === '' ? undefined : startedAt.get(callId)
+      const turn = callId === '' ? undefined : turnByCall.get(callId)
+      if (callId !== '') {
+        startedAt.delete(callId)
+        turnByCall.delete(callId)
+      }
+      const timing = {
+        ...(typeof started === 'number' ? { durationMs: Math.max(0, Date.now() - started) } : {}),
+        ...(typeof turn === 'number' ? { turn } : {}),
+      }
+      const record = buildRecord(exec, result, options, timing)
       if (record === undefined) return
       writerFor(options.file).append(record)
     } catch (error) {

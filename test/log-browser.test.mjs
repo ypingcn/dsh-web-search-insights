@@ -480,6 +480,9 @@ await writeFile(
       url: 'https://example.com/x',
       ok: false,
       error: { code: 'TIMEOUT', name: 'Error', message: 'took, too long' },
+      durationMs: 12,
+      turn: 3,
+      finalUrl: 'https://example.com/final',
     },
   ]),
 )
@@ -495,7 +498,7 @@ installLogBrowserRoute(fakeCtx, () => csvFile)
   assert.ok(csv.body.startsWith('\uFEFF'), 'UTF-8 BOM keeps CJK readable in spreadsheet apps')
   assert.ok(
     csv.body.includes(
-      'timestamp,tool,ok,session_id,provider,model,call_id,root_call_id,queries,url,hosts,status_code,source_count,truncated,error_code,error_name,error_message,body_kind,content_length',
+      'timestamp,tool,ok,session_id,provider,model,call_id,root_call_id,queries,url,hosts,status_code,source_count,truncated,error_code,error_name,error_message,body_kind,content_length,duration_ms,turn,final_url',
     ),
     'the header names every exported column',
   )
@@ -503,6 +506,7 @@ installLogBrowserRoute(fakeCtx, () => csvFile)
   assert.ok(csv.body.includes('example.com'), 'hosts are flattened and www. is normalized')
   assert.ok(csv.body.includes('TIMEOUT'))
   assert.ok(csv.body.includes('"took, too long"'), 'commas are quoted')
+  assert.ok(csv.body.includes('12,3,https://example.com/final'), 'timing, turn, and redirect fields are exported')
   assert.equal(csv.body.split('\r\n').filter(Boolean).length, 3, 'header plus two records')
 }
 

@@ -20,6 +20,12 @@ export function normalizeQueries(queries) {
 }
 
 /**
+ * @typedef {object} BuildTiming
+ * @property {number} [durationMs]
+ * @property {number} [turn]
+ */
+
+/**
  * Copy the session/model metadata shared by every observed tool record.
  * @param {any} exec
  * @param {Record<string, any>} record
@@ -34,6 +40,22 @@ function applyAgent(exec, record) {
     if (typeof model === 'string' && model !== '') record.model = model
     const cwd = agent.session?.meta?.cwd
     if (typeof cwd === 'string' && cwd !== '') record.cwd = cwd
+  }
+}
+
+/**
+ * Copy optional timing fields measured by the host observer.
+ * @param {Record<string, any>} record
+ * @param {BuildTiming | undefined} timing
+ * @returns {void}
+ */
+function applyTiming(record, timing) {
+  if (timing === undefined || timing === null) return
+  if (typeof timing.durationMs === 'number' && Number.isFinite(timing.durationMs) && timing.durationMs >= 0) {
+    record.durationMs = Math.round(timing.durationMs)
+  }
+  if (typeof timing.turn === 'number' && Number.isInteger(timing.turn) && timing.turn > 0) {
+    record.turn = timing.turn
   }
 }
 
@@ -64,9 +86,10 @@ function applyError(record, result, options) {
  * @param {any} exec - settled execution.
  * @param {any} result - settled canonical result.
  * @param {import('./config.js').NormalizedConfig} options - normalized config.
+ * @param {BuildTiming | undefined} timing - optional duration and turn.
  * @returns {Record<string, any> | undefined} record to append.
  */
-function buildFetchRecord(exec, result, options) {
+function buildFetchRecord(exec, result, options, timing) {
   const url = typeof exec.arguments?.url === 'string' ? normalizeUrl(exec.arguments.url) : ''
   if (url === '') return undefined
 
@@ -80,6 +103,7 @@ function buildFetchRecord(exec, result, options) {
     url,
   }
   applyAgent(exec, record)
+  applyTiming(record, timing)
 
   if (result?.isError) {
     return applyError(record, result, options) ? record : undefined
@@ -91,6 +115,8 @@ function buildFetchRecord(exec, result, options) {
   record.truncated = value?.truncated === true
   if (typeof value?.body?.kind === 'string' && value.body.kind !== '') record.bodyKind = value.body.kind
   if (typeof value?.body?.content === 'string') record.contentLength = value.body.content.length
+  const finalUrl = typeof value?.url === 'string' ? normalizeUrl(value.url) : ''
+  if (finalUrl !== '' && finalUrl !== url) record.finalUrl = finalUrl
   return record
 }
 
@@ -98,10 +124,11 @@ function buildFetchRecord(exec, result, options) {
  * @param {any} exec - settled execution: `name`, `callId`, `rootCallId`, `arguments`, `agent`.
  * @param {any} result - settled canonical result (`{ isError, value }`).
  * @param {import('./config.js').NormalizedConfig} options - normalized config.
+ * @param {BuildTiming} [timing] - optional duration and turn measured by the host.
  * @returns {Record<string, any> | undefined} record to append, or `undefined` to skip.
  */
-export function buildRecord(exec, result, options) {
-  if (exec?.name === 'web_fetch') return buildFetchRecord(exec, result, options)
+export function buildRecord(exec, result, options, timing) {
+  if (exec?.name === 'web_fetch') return buildFetchRecord(exec, result, options, timing)
   if (exec?.name !== 'web_search') return undefined
 
   const queries = normalizeQueries(exec?.arguments?.queries)
@@ -117,6 +144,14 @@ export function buildRecord(exec, result, options) {
     queries,
   }
   applyAgent(exec, record)
+  applyTiming(record, timing)
+  if (
+    typeof exec.arguments?.maxResults === 'number' &&
+    Number.isInteger(exec.arguments.maxResults) &&
+    exec.arguments.maxResults > 0
+  ) {
+    record.maxResults = exec.arguments.maxResults
+  }
 
   if (result?.isError) {
     return applyError(record, result, options) ? record : undefined

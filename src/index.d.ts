@@ -18,8 +18,14 @@ export interface WebSearchLogRecord {
   provider?: string
   model?: string
   cwd?: string
+  /** Wall-clock duration from pre-execute to result, in milliseconds. */
+  durationMs?: number
+  /** Turn number learned from committed session events. */
+  turn?: number
   /** Search keywords, in call order. */
   queries: string[]
+  /** Requested result limit, when the call supplied one. */
+  maxResults?: number
   ok: boolean
   sourceCount?: number
   truncated?: boolean
@@ -46,8 +52,14 @@ export interface WebFetchLogRecord {
   provider?: string
   model?: string
   cwd?: string
+  /** Wall-clock duration from pre-execute to result, in milliseconds. */
+  durationMs?: number
+  /** Turn number learned from committed session events. */
+  turn?: number
   /** Requested URL, normalized. */
   url: string
+  /** Final URL after redirects, when it differs from `url`. */
+  finalUrl?: string
   ok: boolean
   statusCode?: number
   truncated?: boolean
@@ -107,10 +119,16 @@ export declare function apply(ctx: Context, config?: Config): () => Promise<void
 
 export declare function normalizeQueries(queries: unknown): string[]
 
+export interface BuildTiming {
+  durationMs?: number
+  turn?: number
+}
+
 export declare function buildRecord(
   exec: any,
   result: any,
   options: NormalizedConfig,
+  timing?: BuildTiming,
 ): WebInsightLogRecord | undefined
 
 export interface JsonlWriterLogger {
