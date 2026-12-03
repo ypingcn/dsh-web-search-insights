@@ -93,7 +93,7 @@ dsh plugin --profile web add link:/path/to/dsh-web-search-insights
 
 ```text
 GET /api/dsh-web-search-insights/logs?q=&tool=&status=&from=&to=&host=&tz=&offset=&limit=&format=
-GET /api/dsh-web-search-insights/stats?days=&tz=&refresh=&format=json
+GET /api/dsh-web-search-insights/stats?days=&tz=&q=&refresh=&format=json
 ```
 
 两个路由都复用宿主连接服务做认证，未登录请求返回 401/403；插件被禁用时返回 404。

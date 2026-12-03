@@ -374,6 +374,10 @@ const STOPWORDS = new Set([
 /** @type {Map<string, { at: number, value: AggregateResult }>} */
 const cache = new Map()
 
+/** Concurrent misses for the same key share one aggregation pass. */
+/** @type {Map<string, Promise<AggregateResult>>} */
+const inFlight = new Map()
+
 /** Host timezone, used when the browser sends none or an invalid one. */
 /**
  * @returns {string}
@@ -1039,14 +1043,24 @@ function exportStamp() {
   return new Date().toISOString().replace(/[:.]/gu, '-')
 }
 
-/** @param {string[]} files @returns {Promise<string>} */
+/**
+ * Build a cheap identity for the current log file set.
+ *
+ * Size and mtime catch appends and rotations; the inode also catches a file
+ * replaced with the same size and millisecond timestamp (for example by a
+ * backup restore). The file list itself is part of the key so adding a rotated
+ * sibling always invalidates the result.
+ *
+ * @param {string[]} files
+ * @returns {Promise<string>}
+ */
 async function signatureOf(files) {
   /** @type {string[]} */
-  const parts = []
+  const parts = [String(files.length)]
   for (const file of files) {
     try {
       const info = await stat(file)
-      parts.push(`${file}:${info.size}:${info.mtimeMs}`)
+      parts.push(`${file}:${info.size}:${info.mtimeMs}:${info.ino ?? 0}`)
     } catch {
       parts.push(`${file}:missing`)
     }
@@ -1115,8 +1129,21 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     if (!refresh && hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) {
       value = hit.value
     } else {
-      value = await aggregateLogs(files, { days, timeZone, keywordFilter })
-      remember(key, value)
+      // A burst of panels opening at once must not launch one full scan per
+      // request. The first miss owns the work; the rest await the same result.
+      let pending = inFlight.get(key)
+      if (pending === undefined) {
+        pending = aggregateLogs(files, { days, timeZone, keywordFilter })
+          .then((result) => {
+            remember(key, result)
+            return result
+          })
+          .finally(() => {
+            inFlight.delete(key)
+          })
+        inFlight.set(key, pending)
+      }
+      value = await pending
     }
     if (format === 'json') {
       // A snapshot is the bare statistics value, not the route envelope, so

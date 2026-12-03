@@ -465,6 +465,22 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(payload.value.timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
 }
 
+// Concurrent requests for one cache key share a single aggregation result.
+{
+  const results = await Promise.all([
+    get({ rawQuery: '?days=7&q=concurrent' }),
+    get({ rawQuery: '?days=7&q=concurrent' }),
+    get({ rawQuery: '?days=7&q=concurrent' }),
+  ])
+  for (const result of results) {
+    assert.equal(result.status, 200)
+    assert.equal(result.payload.ok, true)
+    assert.equal(result.payload.value.keywordFilter, 'concurrent')
+  }
+  assert.deepEqual(results[0].payload.value, results[1].payload.value)
+  assert.deepEqual(results[1].payload.value, results[2].payload.value)
+}
+
 // --- Snapshot export ---
 {
   const { status, headers, payload } = await get({ rawQuery: '?days=7&format=json' })
