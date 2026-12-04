@@ -419,6 +419,24 @@ const statsFixture = {
     errors: [{ code: 'TIMEOUT', count: 1 }],
     coverage: { matchedRecords: 4, earliestDay: '2026-11-01' },
   },
+  quality: {
+    funnel: { searches: 4, sources: 6, cited: 2, fetches: 4, fetchSucceeded: 3 },
+    avgSourcesPerSearch: 1.5,
+    searchTruncatedCalls: 0,
+    searchTruncatedRate: 0,
+    fetchCoverage: 1,
+    fetchSuccessRate: 0.75,
+    sourceHosts: [{ host: 'example.com', count: 3 }],
+    duration: { samples: 2, avg: 100, p50: 80, p95: 120, slowCalls: 0, thresholdMs: 3000 },
+    citation: {
+      turns: 2,
+      sessions: 1,
+      cited: 2,
+      returned: 3,
+      rate: 2 / 3,
+      window: { cited: 2, returned: 3, rate: 2 / 3 },
+    },
+  },
 }
 stateOverrides.set(null, statsFixture)
 stateOverrides.set('loading', 'ready')
@@ -536,15 +554,31 @@ assert.deepEqual(
   statsSpans
     .filter((node) => node.props?.className === 'wss-metric-label')
     .map((node) => node.children.join('')),
-  ['搜索次数', '关键词总数', '涉及会话', '失败次数', '抓取次数', '抓取失败', '涉及域名'],
-  'the fetch panel folds the failure rate into the failure card',
+  [
+    '搜索次数',
+    '关键词总数',
+    '涉及会话',
+    '失败次数',
+    '抓取次数',
+    '抓取失败',
+    '涉及域名',
+    '平均来源数',
+    '抓取覆盖率',
+    '抓取成功率',
+    '窗口去重引用率',
+    '会话引用率',
+    '引用来源',
+    'P50 耗时',
+    'P95 耗时',
+  ],
+  'the fetch and quality panels keep their metric cards',
 )
 assert.deepEqual(
   elementsOfType(statsReadyElement, 'strong')
     .filter((node) => node.props?.className === 'wss-metric-value')
     .map((node) => node.children.join('')),
-  ['5', '9', '2', '1', '4', '1（25%）', '2'],
-  'the failure rate rides in the failure card value instead of its own hint',
+  ['5', '9', '2', '1', '4', '1（25%）', '2', '1.5', '100%', '75%', '67%', '67%', '2', '80 ms', '120 ms'],
+  'the failure rate and quality metrics render their formatted values',
 )
 assert.equal(
   statsSpans.filter((node) => node.props?.className === 'wss-metric-hint').length,
@@ -555,7 +589,7 @@ assert.deepEqual(
   statsSpans
     .filter((node) => node.props?.className === 'wss-rank-count')
     .map((node) => node.children.join('')),
-  ['3', '1', '3', '1', '1'],
+  ['3', '1', '3', '1', '1', '3'],
   'ranked rows drop the repeated count unit',
 )
 assert.doesNotMatch(
