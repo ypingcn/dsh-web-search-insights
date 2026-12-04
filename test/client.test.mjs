@@ -446,6 +446,18 @@ const statsReadyText = JSON.stringify(statsReadyElement)
 stateOverrides.clear()
 
 assert.match(statsReadyText, /搜索次数/, 'the ready view shows the call metric')
+assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
+assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
+assert.equal(
+  (statsReadyText.match(/"className":"wss-funnel-step"/g) ?? []).length,
+  5,
+  'the funnel is a five-cell control instead of a sentence',
+)
+assert.match(
+  JSON.stringify(statsPane.component({ t, openPluginConfig: () => {} })),
+  /插件配置/,
+  'the statistics header links to the plugin configuration page',
+)
 assert.match(statsReadyText, /关键词分布/, 'the ready view shows the keyword section')
 assert.equal(
   (statsReadyText.match(/"role":"tablist"/g) ?? []).length,
@@ -878,6 +890,13 @@ const configSlot = registrations.find((entry) => entry.options.name === 'plugins
 assert.ok(configSlot, 'bundle config page must be registered')
 assert.equal(configSlot.options.key, '@ypingcn/dsh-web-search-insights')
 assert.equal(configSlot.options.locale, 'dsh-web-search-insights')
+const settingsTab = registrations.find((entry) => entry.options.name === 'settings.plugins.tab')
+assert.ok(settingsTab, 'the configuration card must also appear in Settings → Plugins')
+assert.equal(settingsTab.options.id, 'web-search-insights')
+assert.equal(settingsTab.options.locale, 'dsh-web-search-insights')
+assert.equal(settingsTab.options.label(), '搜索溯源')
+assert.ok(settingsTab.options.inject().store, 'the settings tab reuses a config form face')
+
 const configFace = configSlot.options.inject()
 const configCard = configSlot.component({ ...configFace, view: 'page', t })
 const configText = JSON.stringify(configCard)
