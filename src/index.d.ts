@@ -20,6 +20,10 @@ export interface WebSearchLogRecord {
   cwd?: string
   /** Wall-clock duration from pre-execute to result, in milliseconds. */
   durationMs?: number
+  /** Time spent waiting for policy/approval before dispatch, when available. */
+  queueMs?: number
+  /** Dispatch-only duration from execute to result, when available. */
+  executeMs?: number
   /** Turn number learned from committed session events. */
   turn?: number
   /** Search keywords, in call order. */
@@ -54,6 +58,10 @@ export interface WebFetchLogRecord {
   cwd?: string
   /** Wall-clock duration from pre-execute to result, in milliseconds. */
   durationMs?: number
+  /** Time spent waiting for policy/approval before dispatch, when available. */
+  queueMs?: number
+  /** Dispatch-only duration from execute to result, when available. */
+  executeMs?: number
   /** Turn number learned from committed session events. */
   turn?: number
   /** Requested URL, normalized. */
@@ -73,7 +81,27 @@ export interface WebFetchLogRecord {
   }
 }
 
-export type WebInsightLogRecord = WebSearchLogRecord | WebFetchLogRecord
+/** One turn summary written after `turn/end` for cross-session citation statistics. */
+export interface TurnLogRecord {
+  v: 1
+  ts: string
+  tool: 'turn'
+  kind: 'turn'
+  sessionId: string
+  turn: number
+  searches: number
+  returned: number
+  cited: number
+  local: number
+  fetches: number
+  fetchFailed: number
+  sourceKeys?: string[]
+  citedKeys?: string[]
+  sessionCited?: number
+  sessionReturned?: number
+}
+
+export type WebInsightLogRecord = WebSearchLogRecord | WebFetchLogRecord | TurnLogRecord
 
 export interface Config {
   enabled?: boolean
@@ -121,6 +149,8 @@ export declare function normalizeQueries(queries: unknown): string[]
 
 export interface BuildTiming {
   durationMs?: number
+  queueMs?: number
+  executeMs?: number
   turn?: number
 }
 
@@ -130,6 +160,13 @@ export declare function buildRecord(
   options: NormalizedConfig,
   timing?: BuildTiming,
 ): WebInsightLogRecord | undefined
+
+export declare function buildTurnSummary(
+  sessionId: string,
+  turn: number,
+  turnState: any,
+  sessionTotals: any,
+): TurnLogRecord | undefined
 
 export interface JsonlWriterLogger {
   warn?: (message: string) => void
@@ -267,6 +304,7 @@ export interface SearchStats {
     funnel: {
       searches: number
       sources: number
+      cited: number
       fetches: number
       fetchSucceeded: number
     }
@@ -283,6 +321,19 @@ export interface SearchStats {
       p95: number
       slowCalls: number
       thresholdMs: number
+      calls: Array<{ tool: string; ts: string; ms: number; label: string }>
+    }
+    citation: {
+      turns: number
+      sessions: number
+      cited: number
+      returned: number
+      rate: number
+      window: {
+        cited: number
+        returned: number
+        rate: number
+      }
     }
   }
 }

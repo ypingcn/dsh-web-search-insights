@@ -22,6 +22,8 @@ export function normalizeQueries(queries) {
 /**
  * @typedef {object} BuildTiming
  * @property {number} [durationMs]
+ * @property {number} [queueMs]
+ * @property {number} [executeMs]
  * @property {number} [turn]
  */
 
@@ -51,8 +53,16 @@ function applyAgent(exec, record) {
  */
 function applyTiming(record, timing) {
   if (timing === undefined || timing === null) return
-  if (typeof timing.durationMs === 'number' && Number.isFinite(timing.durationMs) && timing.durationMs >= 0) {
-    record.durationMs = Math.round(timing.durationMs)
+  /** @type {Array<[string, number | undefined]>} */
+  const fields = [
+    ['durationMs', timing.durationMs],
+    ['queueMs', timing.queueMs],
+    ['executeMs', timing.executeMs],
+  ]
+  for (const [field, value] of fields) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      record[field] = Math.round(value)
+    }
   }
   if (typeof timing.turn === 'number' && Number.isInteger(timing.turn) && timing.turn > 0) {
     record.turn = timing.turn
@@ -117,6 +127,84 @@ function buildFetchRecord(exec, result, options, timing) {
   if (typeof value?.body?.content === 'string') record.contentLength = value.body.content.length
   const finalUrl = typeof value?.url === 'string' ? normalizeUrl(value.url) : ''
   if (finalUrl !== '' && finalUrl !== url) record.finalUrl = finalUrl
+  return record
+}
+
+/**
+ * Read a non-negative integer from projection state.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function countOf(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0
+}
+
+/**
+ * Build one cross-session citation summary for a completed turn.
+ *
+ * The audit log deliberately never stores the answer text, so the projection
+ * is the only place that knows how many URLs the final answer cited. This
+ * summary records that outcome without duplicating the answer.
+ *
+ * @param {string} sessionId
+ * @param {number} turn
+ * @param {any} turnState - projection turn state.
+ * @param {any} sessionTotals - projection session totals.
+ * @returns {Record<string, any> | undefined} summary record or undefined when the turn had no web activity.
+ */
+export function buildTurnSummary(sessionId, turn, turnState, sessionTotals) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  if (!Number.isInteger(turn) || turn <= 0) return undefined
+  if (turnState === null || typeof turnState !== 'object') return undefined
+  const searches = countOf(turnState.searchCalls)
+  const returned = countOf(turnState.returned)
+  const cited = countOf(turnState.cited)
+  const local = countOf(turnState.local)
+  const fetches =
+    typeof turnState.fetchCount === 'number'
+      ? countOf(turnState.fetchCount)
+      : Array.isArray(turnState.fetches)
+        ? turnState.fetches.length
+        : 0
+  const fetchFailed = countOf(turnState.failedFetchCount)
+  if (searches === 0 && returned === 0 && cited === 0 && fetches === 0 && fetchFailed === 0) {
+    return undefined
+  }
+  /** @type {Record<string, any>} */
+  const record = {
+    v: 1,
+    ts: new Date().toISOString(),
+    tool: 'turn',
+    kind: 'turn',
+    sessionId,
+    turn,
+    searches,
+    returned,
+    cited,
+    local,
+    fetches,
+    fetchFailed,
+  }
+  if (Array.isArray(turnState.sources)) {
+    /** @type {string[]} */
+    const sourceKeys = []
+    /** @type {string[]} */
+    const citedKeys = []
+    for (const source of turnState.sources) {
+      if (source === null || typeof source !== 'object' || typeof source.key !== 'string') continue
+      if (source.key === '') continue
+      if (sourceKeys.length < 200 && !sourceKeys.includes(source.key)) sourceKeys.push(source.key)
+      if (source.cited === true && citedKeys.length < 200 && !citedKeys.includes(source.key)) {
+        citedKeys.push(source.key)
+      }
+    }
+    if (sourceKeys.length > 0) record.sourceKeys = sourceKeys
+    if (citedKeys.length > 0) record.citedKeys = citedKeys
+  }
+  if (sessionTotals !== null && typeof sessionTotals === 'object') {
+    if (typeof sessionTotals.cited === 'number') record.sessionCited = countOf(sessionTotals.cited)
+    if (typeof sessionTotals.returned === 'number') record.sessionReturned = countOf(sessionTotals.returned)
+  }
   return record
 }
 

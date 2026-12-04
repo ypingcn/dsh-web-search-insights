@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, buildRecord, Config, name } from '../src/index.js'
+import { apply, buildRecord, buildTurnSummary, Config, name } from '../src/index.js'
 import { normalizeConfig, readConfigField, snapshotConfig } from '../src/config.js'
 import { JsonlWriter } from '../src/writer.js'
 
@@ -171,9 +171,11 @@ try {
       { ...searchExec(), arguments: { queries: ['timed'], maxResults: 5 } },
       successResult,
       normalizeConfig({}),
-      { durationMs: 42.4, turn: 3 },
+      { durationMs: 42.4, queueMs: 12.2, executeMs: 30.1, turn: 3 },
     )
     assert.equal(timed.durationMs, 42)
+    assert.equal(timed.queueMs, 12)
+    assert.equal(timed.executeMs, 30)
     assert.equal(timed.turn, 3)
     assert.equal(timed.maxResults, 5)
 
@@ -194,7 +196,81 @@ try {
     assert.equal(redirected.finalUrl, 'https://example.com/new')
   }
 
-  // 3c. The host observer measures duration and reads the current turn.
+  // 3b2. Turn summaries carry the citation outcome without answer text.
+  {
+    const summary = buildTurnSummary(
+      'session-1',
+      2,
+      {
+        searchCalls: 2,
+        returned: 3,
+        cited: 1,
+        local: 1,
+        fetchCount: 1,
+        failedFetchCount: 0,
+        sources: [
+          { key: 'a', cited: true },
+          { key: 'b', cited: false },
+        ],
+      },
+      { cited: 4, returned: 6 },
+    )
+    assert.equal(summary.tool, 'turn')
+    assert.equal(summary.kind, 'turn')
+    assert.equal(summary.turn, 2)
+    assert.equal(summary.searches, 2)
+    assert.equal(summary.returned, 3)
+    assert.equal(summary.cited, 1)
+    assert.equal(summary.fetches, 1)
+    assert.equal(summary.sessionCited, 4)
+    assert.equal(summary.sessionReturned, 6)
+    assert.deepEqual(summary.sourceKeys, ['a', 'b'])
+    assert.deepEqual(summary.citedKeys, ['a'])
+    assert.equal(buildTurnSummary('session-1', 0, { searchCalls: 1 }, {}), undefined)
+  }
+
+  // 3c. A turn/end writes one summary through the retained projection handle.
+  {
+    const summaryFile = join(root, 'turn-summary.jsonl')
+    const handle = {
+      stateOf: () => ({
+        turns: {
+          '2': {
+            searchCalls: 1,
+            returned: 2,
+            cited: 1,
+            local: 1,
+            fetchCount: 1,
+            failedFetchCount: 0,
+          },
+        },
+        session: { cited: 3, returned: 4 },
+      }),
+    }
+    ctx = createContext()
+    ctx.inject = (services, factory) => {
+      if (services[0] === 'sessionProjections') {
+        factory({
+          sessionProjections: {
+            register: () => new Promise((resolve) => setTimeout(() => resolve(handle), 400)),
+          },
+        })
+      }
+      return { dispose: async () => {} }
+    }
+    dispose = apply(ctx, { file: summaryFile })
+    ctx.emit('session/event', { id: 'session-1' }, { type: 'turn/end', data: { turn: 2 } })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    await dispose()
+    const [summary] = await readRecords(summaryFile)
+    assert.equal(summary.tool, 'turn')
+    assert.equal(summary.sessionId, 'session-1')
+    assert.equal(summary.turn, 2)
+    assert.equal(summary.cited, 1)
+    assert.equal(summary.sessionCited, 3)
+  }
+
+  // 3d. The host observer measures duration and reads the current turn.
   {
     const timedFile = join(root, 'timed.jsonl')
     ctx = createContext()
@@ -202,12 +278,15 @@ try {
     ctx.emit('session/event', { id: 'session-1' }, { type: 'turn/start', data: { turn: 4 } })
     ctx.emit('session/event', { id: 'session-1' }, { type: 'tool/call', data: { callId: 'call_1' } })
     ctx.emit('tools/pre-execute', searchExec(), () => Promise.resolve('allow'))
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    ctx.emit('tools/execute', searchExec(), () => Promise.resolve('allow'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
     ctx.emit('tools/result', searchExec(), successResult)
     await dispose()
     const [timedRecord] = await readRecords(timedFile)
     assert.equal(timedRecord.turn, 4)
     assert.ok(timedRecord.durationMs >= 5, 'pre-execute to result time is recorded')
+    assert.ok(timedRecord.executeMs >= 5, 'execute to result time is recorded')
+    assert.ok(timedRecord.queueMs >= 0, 'queue time is recorded separately')
   }
 
   const fetchErrorFile = join(root, 'fetch-error.jsonl')
