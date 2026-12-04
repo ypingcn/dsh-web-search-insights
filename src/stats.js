@@ -20,7 +20,7 @@
  * @module dsh-web-search-insights/stats
  */
 import { createReadStream } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
+import { open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { getErrorCode, getRouteRejection } from './quick-search.js'
@@ -121,6 +121,13 @@ const CACHE_MAX_ENTRIES = 8
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
  * @property {number[]} durations
+ * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
+ * @property {number} turnSummaries
+ * @property {number} turnCited
+ * @property {number} turnReturned
+ * @property {Set<string>} windowSourceKeys
+ * @property {Set<string>} windowCitedKeys
+ * @property {Map<string, { turn: number, cited: number, returned: number }>} citationSessions
  */
 
 /** Fully normalized input to the wire-payload shaper. */
@@ -156,6 +163,13 @@ const CACHE_MAX_ENTRIES = 8
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
  * @property {number[]} durations
+ * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
+ * @property {number} turnSummaries
+ * @property {number} turnCited
+ * @property {number} turnReturned
+ * @property {Set<string>} windowSourceKeys
+ * @property {Set<string>} windowCitedKeys
+ * @property {Map<string, { turn: number, cited: number, returned: number }>} citationSessions
  */
 
 /** One top-N keyword distribution. */
@@ -197,7 +211,7 @@ const CACHE_MAX_ENTRIES = 8
  *   coverage: { matchedRecords: number, earliestDay?: string },
  * }} fetch
  * @property {{
- *   funnel: { searches: number, sources: number, fetches: number, fetchSucceeded: number },
+ *   funnel: { searches: number, sources: number, cited: number, fetches: number, fetchSucceeded: number },
  *   avgSourcesPerSearch: number,
  *   searchTruncatedCalls: number,
  *   searchTruncatedRate: number,
@@ -400,12 +414,60 @@ const STOPWORDS = new Set([
   'with',
 ])
 
-/** @type {Map<string, { at: number, value: AggregateResult }>} */
+/** Result cache byte budget, an estimate over the retained maps. */
+const CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+/** Incremental window states kept for append-only updates. */
+const INCREMENTAL_MAX_ENTRIES = 3
+
+/** Estimated byte budget for incremental windows. */
+const INCREMENTAL_MAX_BYTES = 32 * 1024 * 1024
+
+/** Worker cold-scan timeout; a timeout falls back to the main thread. */
+const WORKER_TIMEOUT_MS = 15_000
+
+/** @type {Map<string, { at: number, value: AggregateInput, bytes: number }>} */
 const cache = new Map()
 
+/** Estimated bytes retained by the result cache. */
+let cacheBytes = 0
+
 /** Concurrent misses for the same key share one aggregation pass. */
-/** @type {Map<string, Promise<AggregateResult>>} */
+/** @type {Map<string, Promise<AggregateInput>>} */
 const inFlight = new Map()
+
+/**
+ * Per-window incremental states. Each state carries one mutable ScanState plus
+ * the byte offset already consumed from every file.
+ * @typedef {object} IncrementalState
+ * @property {string} timeZone
+ * @property {number} days
+ * @property {Map<string, { size: number, mtimeMs: number, ino: number, offset: number }>} files
+ * @property {ScanState} state
+ * @property {number} bytes
+ */
+
+/** @type {Map<string, IncrementalState>} */
+const incrementalCache = new Map()
+
+/** Estimated bytes retained by incremental windows. */
+let incrementalBytes = 0
+
+/** Windows already prewarmed near local midnight. */
+const prewarmKeys = new Set()
+
+/** Sidecar suffix; shares the active log's directory and permissions. */
+const PERSIST_SUFFIX = '.stats-index.json'
+
+/** Debounce before writing a changed incremental window to disk. */
+const PERSIST_DEBOUNCE_MS = 500
+
+/** Windows already probed for a sidecar, keyed by active file + window. */
+const persistentLoaded = new Set()
+
+/** Pending sidecar writes, keyed by sidecar path. */
+/** @type {Map<string, ReturnType<typeof setTimeout>>} */
+const persistTimers = new Map()
 
 /** Host timezone, used when the browser sends none or an invalid one. */
 /**
@@ -699,6 +761,22 @@ function rankKeywords(map, total, overflow, top, filter = '') {
 }
 
 /**
+ * Prefer the dispatch-only duration when available; older records only have
+ * the pre-execute-to-result total.
+ * @param {Record<string, any>} record
+ * @returns {number | undefined}
+ */
+function callDuration(record) {
+  if (typeof record.executeMs === 'number' && Number.isFinite(record.executeMs) && record.executeMs >= 0) {
+    return record.executeMs
+  }
+  if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
+    return record.durationMs
+  }
+  return undefined
+}
+
+/**
  * Fold one in-window `web_fetch` record into the fetch counters. Fetch
  * metrics stay separate from search calls so the existing "search count"
  * meaning never changes.
@@ -715,8 +793,15 @@ function foldFetch(record, state) {
   state.fetchCalls += 1
   if (record.ok === false) state.fetchFailed += 1
   if (record.truncated === true) state.fetchTruncated += 1
-  if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
-    state.durations.push(record.durationMs)
+  const duration = callDuration(record)
+  if (duration !== undefined) {
+    state.durations.push(duration)
+    state.durationCalls.push({
+      tool: record.tool,
+      ts,
+      ms: duration,
+      label: typeof record.url === 'string' ? record.url.slice(0, 240) : '',
+    })
   }
 
   const status = Number.isFinite(record.statusCode)
@@ -741,8 +826,135 @@ function foldFetch(record, state) {
 }
 
 /**
- * Read one JSONL file and fold its in-window `web_search` and `web_fetch`
- * records.
+ * Fold one turn summary into the latest per-session citation state.
+ * @param {Record<string, any>} record
+ * @param {ScanState} state
+ */
+function foldTurnSummary(record, state) {
+  state.turnSummaries += 1
+  const sessionId = typeof record.sessionId === 'string' ? record.sessionId : ''
+  if (sessionId === '') return
+  const turn = Number.isInteger(record.turn) ? record.turn : 0
+  const turnCited = Number.isFinite(record.cited) ? record.cited : 0
+  const turnReturned = Number.isFinite(record.returned) ? record.returned : 0
+  state.turnCited += turnCited
+  state.turnReturned += turnReturned
+  if (Array.isArray(record.sourceKeys)) {
+    for (const key of record.sourceKeys) {
+      if (typeof key === 'string' && key !== '' && state.windowSourceKeys.size < 5000) {
+        state.windowSourceKeys.add(key)
+      }
+    }
+  }
+  if (Array.isArray(record.citedKeys)) {
+    for (const key of record.citedKeys) {
+      if (typeof key === 'string' && key !== '' && state.windowCitedKeys.size < 5000) {
+        state.windowCitedKeys.add(key)
+      }
+    }
+  }
+  let cited = 0
+  if (Number.isFinite(record.sessionCited)) cited = record.sessionCited
+  else if (Number.isFinite(record.cited)) cited = record.cited
+  let returned = 0
+  if (Number.isFinite(record.sessionReturned)) returned = record.sessionReturned
+  else if (Number.isFinite(record.returned)) returned = record.returned
+  const existing = state.citationSessions.get(sessionId)
+  if (existing === undefined || turn >= existing.turn) {
+    state.citationSessions.set(sessionId, { turn, cited, returned })
+  }
+}
+
+/**
+ * Fold one parsed JSONL record into a scan state.
+ * @param {any} record
+ * @param {ScanState} state
+ * @returns {void}
+ */
+function foldRecord(record, state) {
+  if (record === null || typeof record !== 'object') return
+  if (record.tool !== 'web_search' && record.tool !== 'web_fetch' && record.tool !== 'turn') return
+  const ts = typeof record.ts === 'string' ? record.ts : ''
+  if (ts === '') return
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return
+  if (state.earliestTs === undefined || ts < state.earliestTs) state.earliestTs = ts
+
+  const day = state.dayOf(date)
+  if (!state.daySet.has(day)) return
+  if (record.tool === 'turn') {
+    foldTurnSummary(record, state)
+    return
+  }
+  if (record.tool === 'web_fetch') {
+    foldFetch(record, state)
+    return
+  }
+  state.matched += 1
+  const bucket = state.buckets.get(day)
+  if (bucket === undefined) return
+  bucket.calls += 1
+  state.totals.calls += 1
+  // A failed call still belongs to a session, so it counts toward the
+  // session metric even though it contributes no queries or sources.
+  if (typeof record.sessionId === 'string' && record.sessionId !== '') {
+    state.totals.sessions.add(record.sessionId)
+    state.daySessions.get(day)?.add(record.sessionId)
+  }
+  const duration = callDuration(record)
+  if (duration !== undefined) {
+    state.durations.push(duration)
+    const label = Array.isArray(record.queries)
+      ? record.queries
+          .filter((/** @type {unknown} */ query) => typeof query === 'string' && query.trim() !== '')
+          .join(' · ')
+          .slice(0, 240)
+      : ''
+    state.durationCalls.push({ tool: record.tool, ts, ms: duration, label })
+  }
+  if (record.truncated === true) state.searchTruncated += 1
+  if (record.ok === false) {
+    bucket.failedCalls += 1
+    state.totals.failedCalls += 1
+    return
+  }
+
+  const queries = []
+  if (Array.isArray(record.queries)) {
+    for (const query of record.queries) {
+      const text = normalizeQuery(query)
+      if (text !== '') queries.push(text)
+    }
+  }
+  if (queries.length === 0) return
+
+  const sources = Number.isFinite(record.sourceCount)
+    ? record.sourceCount
+    : Array.isArray(record.sources)
+      ? record.sources.length
+      : 0
+  bucket.queries += queries.length
+  bucket.sources += sources
+  state.totals.queries += queries.length
+  state.totals.sources += sources
+
+  if (Array.isArray(record.sources)) {
+    for (const source of record.sources) {
+      if (source === null || typeof source !== 'object' || typeof source.url !== 'string') continue
+      const host = hostOfUrl(source.url)
+      if (host !== '') state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + 1)
+    }
+  }
+
+  for (const text of queries) {
+    addKeyword(state.queryMap, text.toLowerCase(), text, 1, state.queryState)
+    state.queryOccurrences += 1
+  }
+}
+
+/**
+ * Read one JSONL file and fold its in-window `web_search`, `web_fetch`,
+ * and turn-summary records.
  * @param {string} file
  * @param {ScanState} state
  */
@@ -767,72 +979,7 @@ async function scanFile(file, state) {
       } catch {
         continue
       }
-      if (record === null || typeof record !== 'object') continue
-      if (record.tool !== 'web_search' && record.tool !== 'web_fetch') continue
-      const ts = typeof record.ts === 'string' ? record.ts : ''
-      if (ts === '') continue
-      const date = new Date(ts)
-      if (Number.isNaN(date.getTime())) continue
-      if (state.earliestTs === undefined || ts < state.earliestTs) state.earliestTs = ts
-
-      const day = state.dayOf(date)
-      if (!state.daySet.has(day)) continue
-      if (record.tool === 'web_fetch') {
-        foldFetch(record, state)
-        continue
-      }
-      state.matched += 1
-      const bucket = state.buckets.get(day)
-      if (bucket === undefined) continue
-      bucket.calls += 1
-      state.totals.calls += 1
-      // A failed call still belongs to a session, so it counts toward the
-      // session metric even though it contributes no queries or sources.
-      if (typeof record.sessionId === 'string' && record.sessionId !== '') {
-        state.totals.sessions.add(record.sessionId)
-        state.daySessions.get(day)?.add(record.sessionId)
-      }
-      if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
-        state.durations.push(record.durationMs)
-      }
-      if (record.truncated === true) state.searchTruncated += 1
-      if (record.ok === false) {
-        bucket.failedCalls += 1
-        state.totals.failedCalls += 1
-        continue
-      }
-
-      const queries = []
-      if (Array.isArray(record.queries)) {
-        for (const query of record.queries) {
-          const text = normalizeQuery(query)
-          if (text !== '') queries.push(text)
-        }
-      }
-      if (queries.length === 0) continue
-
-      const sources = Number.isFinite(record.sourceCount)
-        ? record.sourceCount
-        : Array.isArray(record.sources)
-          ? record.sources.length
-          : 0
-      bucket.queries += queries.length
-      bucket.sources += sources
-      state.totals.queries += queries.length
-      state.totals.sources += sources
-
-      if (Array.isArray(record.sources)) {
-        for (const source of record.sources) {
-          if (source === null || typeof source !== 'object' || typeof source.url !== 'string') continue
-          const host = hostOfUrl(source.url)
-          if (host !== '') state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + 1)
-        }
-      }
-
-      for (const text of queries) {
-        addKeyword(state.queryMap, text.toLowerCase(), text, 1, state.queryState)
-        state.queryOccurrences += 1
-      }
+      foldRecord(record, state)
     }
   } catch {
     state.unreadable += 1
@@ -853,28 +1000,15 @@ export function normalizeKeywordFilter(value) {
 }
 
 /**
- * Fold every log file into the statistics payload.
+ * Create an empty scan state for one time window.
  *
- * @param {string[]} files - log paths, oldest first.
- * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number, keywordFilter?: string }} [options] -
- *   window, timezone, clock, distinct-key cap (tests lower it), and an optional
- *   keyword filter applied to the full retained keyword table.
- * @returns {Promise<ReturnType<typeof shapeResult>>} statistics payload.
+ * @param {string} timeZone
+ * @param {string[]} labels
+ * @param {number} maxKeywords
+ * @returns {ScanState}
  */
-export async function aggregateLogs(files, options = {}) {
-  const days = clampDays(options.days ?? STATS_DEFAULT_DAYS)
-  const timeZone = resolveTimeZone(options.timeZone)
-  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
-  const keywordFilter = normalizeKeywordFilter(options.keywordFilter)
-  const maxKeywords =
-    typeof options.maxKeywords === 'number' &&
-    Number.isInteger(options.maxKeywords) &&
-    options.maxKeywords > 0
-      ? options.maxKeywords
-      : STATS_MAX_KEYWORDS
-
+function createScanState(timeZone, labels, maxKeywords) {
   const dayOf = dayFormatter(timeZone)
-  const labels = buildDayWindow(timeZone, days, now)
   /** @type {Map<string, DayBucket>} */
   const buckets = new Map(
     labels.map((day) => [
@@ -884,9 +1018,7 @@ export async function aggregateLogs(files, options = {}) {
   )
   /** @type {Map<string, Set<string>>} */
   const daySessions = new Map(labels.map((day) => [day, new Set()]))
-
-  /** @type {ScanState} */
-  const state = {
+  return {
     dayOf,
     daySet: new Set(labels),
     buckets,
@@ -910,42 +1042,55 @@ export async function aggregateLogs(files, options = {}) {
     searchTruncated: 0,
     sourceHosts: new Map(),
     durations: [],
+    durationCalls: [],
+    turnSummaries: 0,
+    turnCited: 0,
+    turnReturned: 0,
+    windowSourceKeys: new Set(),
+    windowCitedKeys: new Set(),
+    citationSessions: new Map(),
   }
+}
 
-  for (const file of files) await scanFile(file, state)
-
-  // Terms are derived from the retained whole queries, weighted by how often
-  // each query appeared, so one scan serves both modes.
+/**
+ * Project one scan state into the unfiltered aggregate.
+ *
+ * @param {ScanState} state
+ * @param {number} fileCount
+ * @param {{ timeZone: string, labels: string[], now: number }} meta
+ * @returns {AggregateInput}
+ */
+function finalizeStatsState(state, fileCount, meta) {
   /** @type {Map<string, KeywordEntry>} */
   const termMap = new Map()
-  const termState = { maxKeywords, overflow: 0 }
+  const termState = { maxKeywords: state.queryState.maxKeywords, overflow: 0 }
+  let termTotal = 0
   for (const entry of state.queryMap.values()) {
     for (const term of splitTerms(entry.text)) {
       addKeyword(termMap, term, term, entry.count, termState)
-      state.termTotal += entry.count
+      termTotal += entry.count
     }
   }
-
-  return shapeResult({
-    keywordFilter,
-    timeZone,
-    from: labels[0],
-    to: labels[labels.length - 1],
-    now,
-    buckets,
-    daySessions,
+  return {
+    keywordFilter: '',
+    timeZone: meta.timeZone,
+    from: meta.labels[0],
+    to: meta.labels[meta.labels.length - 1],
+    now: meta.now,
+    buckets: state.buckets,
+    daySessions: state.daySessions,
     totals: state.totals,
     matched: state.matched,
     unreadable: state.unreadable,
-    fileCount: files.length,
+    fileCount,
     earliestTs: state.earliestTs,
     fetchEarliestTs: state.fetchEarliestTs,
-    dayOf,
+    dayOf: state.dayOf,
     queryMap: state.queryMap,
     queryTotal: state.queryOccurrences,
     queryState: state.queryState,
     termMap,
-    termTotal: state.termTotal,
+    termTotal,
     termState,
     fetchCalls: state.fetchCalls,
     fetchFailed: state.fetchFailed,
@@ -957,7 +1102,749 @@ export async function aggregateLogs(files, options = {}) {
     searchTruncated: state.searchTruncated,
     sourceHosts: state.sourceHosts,
     durations: state.durations,
+    durationCalls: state.durationCalls,
+    turnSummaries: state.turnSummaries,
+    turnCited: state.turnCited,
+    turnReturned: state.turnReturned,
+    windowSourceKeys: state.windowSourceKeys,
+    windowCitedKeys: state.windowCitedKeys,
+    citationSessions: state.citationSessions,
+  }
+}
+
+/**
+ * Rehydrate an aggregate into a mutable scan state for incremental folds.
+ *
+ * @param {AggregateInput} core
+ * @returns {ScanState}
+ */
+function stateFromCore(core) {
+  return {
+    dayOf: dayFormatter(core.timeZone),
+    daySet: new Set(core.buckets.keys()),
+    buckets: core.buckets,
+    daySessions: core.daySessions,
+    totals: core.totals,
+    queryMap: core.queryMap,
+    queryState: core.queryState,
+    queryOccurrences: core.queryTotal,
+    termTotal: 0,
+    earliestTs: core.earliestTs,
+    fetchEarliestTs: core.fetchEarliestTs,
+    matched: core.matched,
+    unreadable: core.unreadable,
+    fetchCalls: core.fetchCalls,
+    fetchFailed: core.fetchFailed,
+    fetchTruncated: core.fetchTruncated,
+    fetchMatched: core.fetchMatched,
+    fetchStatuses: core.fetchStatuses,
+    fetchHosts: core.fetchHosts,
+    fetchErrors: core.fetchErrors,
+    searchTruncated: core.searchTruncated,
+    sourceHosts: core.sourceHosts,
+    durations: core.durations,
+    durationCalls: core.durationCalls,
+    turnSummaries: core.turnSummaries,
+    turnCited: core.turnCited,
+    turnReturned: core.turnReturned,
+    windowSourceKeys: core.windowSourceKeys,
+    windowCitedKeys: core.windowCitedKeys,
+    citationSessions: core.citationSessions,
+  }
+}
+
+/**
+ * Merge one delta aggregate into a mutable scan state.
+ * Used by the worker delta path and by the main-thread fallback.
+ *
+ * @param {ScanState} state
+ * @param {AggregateInput} core
+ * @returns {void}
+ */
+function mergeCoreIntoState(state, core) {
+  for (const [day, bucket] of core.buckets) {
+    const target = state.buckets.get(day)
+    if (target === undefined) continue
+    target.calls += bucket.calls
+    target.queries += bucket.queries
+    target.failedCalls += bucket.failedCalls
+    target.sources += bucket.sources
+  }
+  for (const [day, sessions] of core.daySessions) {
+    const target = state.daySessions.get(day)
+    if (target === undefined) continue
+    for (const session of sessions) target.add(session)
+  }
+  state.totals.calls += core.totals.calls
+  state.totals.queries += core.totals.queries
+  state.totals.failedCalls += core.totals.failedCalls
+  state.totals.sources += core.totals.sources
+  for (const session of core.totals.sessions) state.totals.sessions.add(session)
+  for (const [text, entry] of core.queryMap) {
+    addKeyword(state.queryMap, text, entry.text, entry.count, state.queryState)
+  }
+  state.queryState.overflow += core.queryState.overflow
+  state.queryOccurrences += core.queryTotal
+  state.matched += core.matched
+  state.unreadable += core.unreadable
+  if (core.earliestTs !== undefined && (state.earliestTs === undefined || core.earliestTs < state.earliestTs)) {
+    state.earliestTs = core.earliestTs
+  }
+  if (
+    core.fetchEarliestTs !== undefined &&
+    (state.fetchEarliestTs === undefined || core.fetchEarliestTs < state.fetchEarliestTs)
+  ) {
+    state.fetchEarliestTs = core.fetchEarliestTs
+  }
+  state.fetchCalls += core.fetchCalls
+  state.fetchFailed += core.fetchFailed
+  state.fetchTruncated += core.fetchTruncated
+  state.fetchMatched += core.fetchMatched
+  for (const [key, count] of core.fetchStatuses) state.fetchStatuses.set(key, (state.fetchStatuses.get(key) ?? 0) + count)
+  for (const [key, count] of core.fetchHosts) state.fetchHosts.set(key, (state.fetchHosts.get(key) ?? 0) + count)
+  for (const [key, count] of core.fetchErrors) state.fetchErrors.set(key, (state.fetchErrors.get(key) ?? 0) + count)
+  state.searchTruncated += core.searchTruncated
+  for (const [host, count] of core.sourceHosts) state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + count)
+  state.durations.push(...core.durations)
+  state.durationCalls.push(...core.durationCalls)
+  state.turnSummaries += core.turnSummaries
+  state.turnCited += core.turnCited
+  state.turnReturned += core.turnReturned
+  for (const key of core.windowSourceKeys) {
+    if (state.windowSourceKeys.size < 5000) state.windowSourceKeys.add(key)
+  }
+  for (const key of core.windowCitedKeys) {
+    if (state.windowCitedKeys.size < 5000) state.windowCitedKeys.add(key)
+  }
+  for (const [sessionId, entry] of core.citationSessions) {
+    const existing = state.citationSessions.get(sessionId)
+    if (existing === undefined || entry.turn >= existing.turn) state.citationSessions.set(sessionId, entry)
+  }
+}
+
+/**
+ * Fold every log file into the unfiltered aggregate behind the stats payload.
+ *
+ * The route caches this core by file signature and applies a keyword filter at
+ * shape time, so changing `q` never rescans the log.
+ *
+ * @param {string[]} files - log paths, oldest first.
+ * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number }} [options] -
+ *   window, timezone, clock, and the distinct-key cap (tests lower it).
+ * @returns {Promise<AggregateInput>} unfiltered aggregate.
+ */
+export async function aggregateStatsCore(files, options = {}) {
+  const days = clampDays(options.days ?? STATS_DEFAULT_DAYS)
+  const timeZone = resolveTimeZone(options.timeZone)
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
+  const maxKeywords =
+    typeof options.maxKeywords === 'number' &&
+    Number.isInteger(options.maxKeywords) &&
+    options.maxKeywords > 0
+      ? options.maxKeywords
+      : STATS_MAX_KEYWORDS
+
+  const labels = buildDayWindow(timeZone, days, now)
+  const state = createScanState(timeZone, labels, maxKeywords)
+  for (const file of files) await scanFile(file, state)
+  return finalizeStatsState(state, files.length, { timeZone, labels, now })
+}
+
+/**
+ * Rough retained size of one aggregate, used for the cache byte budget.
+ * @param {AggregateInput} core
+ * @returns {number}
+ */
+function estimateCoreBytes(core) {
+  let bytes = 8192
+  bytes += core.buckets.size * 96
+  bytes += core.daySessions.size * 64
+  bytes += core.durations.length * 8
+  bytes += core.durationCalls.length * 96
+  bytes += core.queryMap.size * 80
+  bytes += core.termMap.size * 80
+  bytes += core.fetchStatuses.size * 80
+  bytes += core.fetchHosts.size * 80
+  bytes += core.fetchErrors.size * 80
+  bytes += core.sourceHosts.size * 80
+  bytes += core.citationSessions.size * 96
+  bytes += core.windowSourceKeys.size * 64
+  bytes += core.windowCitedKeys.size * 64
+  bytes += core.totals.sessions.size * 48
+  for (const sessions of core.daySessions.values()) bytes += sessions.size * 32
+  for (const entry of core.queryMap.values()) bytes += Buffer.byteLength(entry.text, 'utf8') + 48
+  for (const entry of core.termMap.values()) bytes += Buffer.byteLength(entry.text, 'utf8') + 48
+  return bytes
+}
+
+/** Read and fold only the complete lines appended since `offset`. */
+/**
+ * @param {string} file
+ * @param {number} offset
+ * @param {ScanState} state
+ * @returns {Promise<{ size: number, mtimeMs: number, ino: number, offset: number } | undefined>}
+ */
+async function readIncrementalDelta(file, offset, state) {
+  let info
+  try {
+    info = await stat(file)
+  } catch {
+    return undefined
+  }
+  if (!info.isFile() || info.size < offset) return undefined
+  if (info.size === offset) {
+    return { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino ?? 0, offset }
+  }
+  /** @type {import('node:fs/promises').FileHandle | undefined} */
+  let handle
+  try {
+    handle = await open(file, 'r')
+    const length = info.size - offset
+    const buffer = Buffer.allocUnsafe(length)
+    let read = 0
+    while (read < length) {
+      const { bytesRead } = await handle.read(buffer, read, length - read, offset + read)
+      if (bytesRead === 0) break
+      read += bytesRead
+    }
+    const lastNewline = buffer.subarray(0, read).lastIndexOf(0x0a)
+    if (lastNewline < 0) {
+      return { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino ?? 0, offset }
+    }
+    const lines = buffer.subarray(0, lastNewline).toString('utf8').split('\n')
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (trimmed === '') continue
+      let record
+      try {
+        record = JSON.parse(trimmed)
+      } catch {
+        continue
+      }
+      foldRecord(record, state)
+    }
+    return {
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ino: info.ino ?? 0,
+      offset: offset + lastNewline + 1,
+    }
+  } catch {
+    state.unreadable += 1
+    return undefined
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close()
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+/**
+ * Scan one file's appended bytes into a delta aggregate.
+ * The worker uses this directly; the main thread uses it as a fallback.
+ *
+ * @param {string} file
+ * @param {number} offset
+ * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number }} [options]
+ * @returns {Promise<{ core: AggregateInput, stamp: { size: number, mtimeMs: number, ino: number, offset: number } } | undefined>}
+ */
+export async function scanDeltaStatsCore(file, offset, options = {}) {
+  const days = clampDays(options.days ?? STATS_DEFAULT_DAYS)
+  const timeZone = resolveTimeZone(options.timeZone)
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
+  const maxKeywords =
+    typeof options.maxKeywords === 'number' &&
+    Number.isInteger(options.maxKeywords) &&
+    options.maxKeywords > 0
+      ? options.maxKeywords
+      : STATS_MAX_KEYWORDS
+  const labels = buildDayWindow(timeZone, days, now)
+  const state = createScanState(timeZone, labels, maxKeywords)
+  const stamp = await readIncrementalDelta(file, offset, state)
+  if (stamp === undefined) return undefined
+  const core = finalizeStatsState(state, 1, { timeZone, labels, now })
+  return { core, stamp }
+}
+
+/** Build a file stamp map for a cold incremental state. */
+/**
+ * @param {string[]} files
+ * @returns {Promise<Map<string, { size: number, mtimeMs: number, ino: number, offset: number }>>}
+ */
+async function stampFiles(files) {
+  /** @type {Map<string, { size: number, mtimeMs: number, ino: number, offset: number }>} */
+  const stamps = new Map()
+  for (const file of files) {
+    try {
+      const info = await stat(file)
+      if (info.isFile()) {
+        stamps.set(file, {
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          ino: info.ino ?? 0,
+          offset: info.size,
+        })
+      }
+    } catch {
+      /* a vanished file is handled on the next rebuild */
+    }
+  }
+  return stamps
+}
+
+/** Serialize one incremental window into a JSON-safe sidecar value. */
+/**
+ * @param {string} windowKey
+ * @param {IncrementalState} entry
+ * @returns {Record<string, any>}
+ */
+function serializeIncremental(windowKey, entry) {
+  return {
+    v: 1,
+    windowKey,
+    timeZone: entry.timeZone,
+    days: entry.days,
+    files: [...entry.files.entries()],
+    state: {
+      buckets: [...entry.state.buckets.entries()],
+      daySessions: [...entry.state.daySessions.entries()].map(([day, sessions]) => [
+        day,
+        [...sessions],
+      ]),
+      totals: { ...entry.state.totals, sessions: [...entry.state.totals.sessions] },
+      queryMap: [...entry.state.queryMap.entries()].map(([key, value]) => [
+        key,
+        value.text,
+        value.count,
+      ]),
+      queryState: entry.state.queryState,
+      queryOccurrences: entry.state.queryOccurrences,
+      earliestTs: entry.state.earliestTs,
+      fetchEarliestTs: entry.state.fetchEarliestTs,
+      matched: entry.state.matched,
+      unreadable: entry.state.unreadable,
+      fetchCalls: entry.state.fetchCalls,
+      fetchFailed: entry.state.fetchFailed,
+      fetchTruncated: entry.state.fetchTruncated,
+      fetchMatched: entry.state.fetchMatched,
+      fetchStatuses: [...entry.state.fetchStatuses.entries()],
+      fetchHosts: [...entry.state.fetchHosts.entries()],
+      fetchErrors: [...entry.state.fetchErrors.entries()],
+      searchTruncated: entry.state.searchTruncated,
+      sourceHosts: [...entry.state.sourceHosts.entries()],
+      durations: entry.state.durations,
+      durationCalls: entry.state.durationCalls,
+      turnSummaries: entry.state.turnSummaries,
+      turnCited: entry.state.turnCited,
+      turnReturned: entry.state.turnReturned,
+      windowSourceKeys: [...entry.state.windowSourceKeys],
+      windowCitedKeys: [...entry.state.windowCitedKeys],
+      citationSessions: [...entry.state.citationSessions.entries()],
+    },
+  }
+}
+
+/** Rehydrate one incremental window from a sidecar value. */
+/**
+ * @param {Record<string, any>} data
+ * @param {string} windowKey
+ * @returns {IncrementalState | undefined}
+ */
+function deserializeIncremental(data, windowKey) {
+  if (data === null || typeof data !== 'object' || data.v !== 1 || data.windowKey !== windowKey) {
+    return undefined
+  }
+  const raw = data.state
+  if (raw === null || typeof raw !== 'object' || typeof data.timeZone !== 'string') return undefined
+  const dayOf = dayFormatter(data.timeZone)
+  const buckets = new Map(
+    (/** @type {Array<[string, any]>} */ (Array.isArray(raw.buckets) ? raw.buckets : [])).map(
+      ([day, bucket]) => [day, { ...bucket }],
+    ),
+  )
+  const daySessions = new Map(
+    (/** @type {Array<[string, string[]]>} */ (Array.isArray(raw.daySessions) ? raw.daySessions : [])).map(
+      ([day, sessions]) => [day, new Set(Array.isArray(sessions) ? sessions : [])],
+    ),
+  )
+  const totalsRaw = raw.totals ?? {}
+  /** @type {ScanState} */
+  const state = {
+    dayOf,
+    daySet: new Set(buckets.keys()),
+    buckets,
+    daySessions,
+    totals: {
+      calls: totalsRaw.calls ?? 0,
+      queries: totalsRaw.queries ?? 0,
+      failedCalls: totalsRaw.failedCalls ?? 0,
+      sources: totalsRaw.sources ?? 0,
+      sessions: new Set(Array.isArray(totalsRaw.sessions) ? totalsRaw.sessions : []),
+    },
+    queryMap: new Map(
+      (/** @type {Array<[string, string, number]>} */ (Array.isArray(raw.queryMap) ? raw.queryMap : [])).map(
+        ([key, text, count]) => [key, { text, count }],
+      ),
+    ),
+    queryState: raw.queryState ?? { maxKeywords: STATS_MAX_KEYWORDS, overflow: 0 },
+    queryOccurrences: raw.queryOccurrences ?? 0,
+    termTotal: 0,
+    earliestTs: raw.earliestTs,
+    fetchEarliestTs: raw.fetchEarliestTs,
+    matched: raw.matched ?? 0,
+    unreadable: raw.unreadable ?? 0,
+    fetchCalls: raw.fetchCalls ?? 0,
+    fetchFailed: raw.fetchFailed ?? 0,
+    fetchTruncated: raw.fetchTruncated ?? 0,
+    fetchMatched: raw.fetchMatched ?? 0,
+    fetchStatuses: new Map(Array.isArray(raw.fetchStatuses) ? raw.fetchStatuses : []),
+    fetchHosts: new Map(Array.isArray(raw.fetchHosts) ? raw.fetchHosts : []),
+    fetchErrors: new Map(Array.isArray(raw.fetchErrors) ? raw.fetchErrors : []),
+    searchTruncated: raw.searchTruncated ?? 0,
+    sourceHosts: new Map(Array.isArray(raw.sourceHosts) ? raw.sourceHosts : []),
+    durations: Array.isArray(raw.durations) ? raw.durations : [],
+    durationCalls: Array.isArray(raw.durationCalls) ? raw.durationCalls : [],
+    turnSummaries: raw.turnSummaries ?? 0,
+    turnCited: raw.turnCited ?? 0,
+    turnReturned: raw.turnReturned ?? 0,
+    windowSourceKeys: new Set(Array.isArray(raw.windowSourceKeys) ? raw.windowSourceKeys : []),
+    windowCitedKeys: new Set(Array.isArray(raw.windowCitedKeys) ? raw.windowCitedKeys : []),
+    citationSessions: new Map(Array.isArray(raw.citationSessions) ? raw.citationSessions : []),
+  }
+  const files = new Map(Array.isArray(data.files) ? data.files : [])
+  return {
+    timeZone: data.timeZone,
+    days: data.days,
+    files,
+    state,
+    bytes: 1024,
+  }
+}
+
+/**
+ * Load one window from the sidecar next to the active log.
+ * @param {string} activeFile
+ * @param {string} windowKey
+ * @returns {Promise<IncrementalState | undefined>}
+ */
+async function loadPersistedIncremental(activeFile, windowKey) {
+  try {
+    const text = await readFile(activeFile + PERSIST_SUFFIX, 'utf8')
+    const data = JSON.parse(text)
+    const entry = deserializeIncremental(data, windowKey)
+    if (entry !== undefined) entry.bytes = Math.max(1024, Math.ceil(text.length * 2))
+    return entry
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Debounced, atomic sidecar write for one incremental window.
+ * @param {string} activeFile
+ * @param {string} windowKey
+ * @param {IncrementalState} entry
+ * @returns {void}
+ */
+function schedulePersistIncremental(activeFile, windowKey, entry) {
+  const path = activeFile + PERSIST_SUFFIX
+  const pending = persistTimers.get(path)
+  if (pending !== undefined) clearTimeout(pending)
+  const timer = setTimeout(() => {
+    persistTimers.delete(path)
+    const temporary = path + '.' + process.pid + '.tmp'
+    try {
+      const body = JSON.stringify(serializeIncremental(windowKey, entry))
+      void writeFile(temporary, body, { encoding: 'utf8', mode: 0o600 })
+        .then(() => rename(temporary, path))
+        .catch(() => {})
+    } catch {
+      /* persistence is best effort */
+    }
+  }, PERSIST_DEBOUNCE_MS)
+  persistTimers.set(path, timer)
+}
+
+/** Seed or replace one incremental state from a cold aggregate. */
+/**
+ * @param {string} key
+ * @param {AggregateInput} core
+ * @param {string[]} files
+ * @param {string} timeZone
+ * @param {number} days
+ * @returns {Promise<void>}
+ */
+async function seedIncremental(key, core, files, timeZone, days) {
+  const state = stateFromCore(core)
+  const stamps = await stampFiles(files)
+  const bytes = estimateCoreBytes(core)
+  const previous = incrementalCache.get(key)
+  if (previous !== undefined) incrementalBytes -= previous.bytes
+  incrementalCache.set(key, { timeZone, days, files: stamps, state, bytes })
+  incrementalBytes += bytes
+  trimIncremental()
+}
+
+/** Evict incremental windows beyond the entry or byte budget. */
+function trimIncremental() {
+  while (
+    incrementalCache.size > INCREMENTAL_MAX_ENTRIES ||
+    incrementalBytes > INCREMENTAL_MAX_BYTES
+  ) {
+    const oldest = incrementalCache.keys().next().value
+    if (oldest === undefined) break
+    const entry = incrementalCache.get(oldest)
+    if (entry !== undefined) incrementalBytes -= entry.bytes
+    incrementalCache.delete(oldest)
+  }
+}
+
+/** Remove one incremental window and its byte accounting. */
+/** @param {string} key */
+function forgetIncremental(key) {
+  const entry = incrementalCache.get(key)
+  if (entry !== undefined) incrementalBytes -= entry.bytes
+  incrementalCache.delete(key)
+}
+
+/**
+ * Near local midnight, warm the next day's window so a long-lived panel does
+ * not pay a cold scan immediately after the date rolls.
+ *
+ * @param {string} activeFile
+ * @param {string[]} files
+ * @param {number} days
+ * @param {string} timeZone
+ * @param {number} now
+ * @returns {Promise<void>}
+ */
+async function prewarmNextWindow(activeFile, files, days, timeZone, now) {
+  let hour
+  try {
+    hour = Number(
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone,
+        hour: '2-digit',
+        hour12: false,
+      }).format(new Date(now)),
+    )
+  } catch {
+    return
+  }
+  if (!Number.isFinite(hour) || hour < 23) return
+  const futureNow = now + 24 * 60 * 60 * 1000
+  const labels = buildDayWindow(timeZone, days, futureNow)
+  const windowKey = `${days}|${timeZone}|${labels[0]}|${labels[labels.length - 1]}`
+  if (prewarmKeys.has(windowKey) || incrementalCache.has(windowKey)) return
+  prewarmKeys.add(windowKey)
+  while (prewarmKeys.size > 10) {
+    const oldest = prewarmKeys.values().next().value
+    if (oldest === undefined) break
+    prewarmKeys.delete(oldest)
+  }
+  const core = await runStatsCoreInWorker(files, { days, timeZone, now: futureNow })
+  if (core === undefined) return
+  await seedIncremental(windowKey, core, files, timeZone, days)
+  // The sidecar only holds the current window; do not overwrite it here.
+}
+
+/** Update an incremental state from appended/new files, or fail for a rebuild. */
+/**
+ * @param {IncrementalState} entry
+ * @param {string[]} files
+ * @param {string} timeZone
+ * @param {number} days
+ * @param {string[]} labels
+ * @param {number} now
+ * @returns {Promise<AggregateInput | undefined>}
+ */
+async function updateIncremental(entry, files, timeZone, days, labels, now) {
+  if (entry.timeZone !== timeZone || entry.days !== days) return undefined
+  const seen = new Set()
+  /** @type {Array<{ file: string, offset: number }>} */
+  const jobs = []
+  for (const file of files) {
+    seen.add(file)
+    const previous = entry.files.get(file)
+    if (previous === undefined) {
+      jobs.push({ file, offset: 0 })
+      continue
+    }
+    let info
+    try {
+      info = await stat(file)
+    } catch {
+      return undefined
+    }
+    if (!info.isFile() || info.size < previous.offset || (info.ino ?? 0) !== previous.ino) {
+      return undefined
+    }
+    if (info.size === previous.size && info.mtimeMs === previous.mtimeMs) continue
+    if (info.size === previous.size) return undefined
+    jobs.push({ file, offset: previous.offset })
+  }
+  for (const file of entry.files.keys()) {
+    if (!seen.has(file)) return undefined
+  }
+  if (jobs.length > 0) {
+    let deltas = await runStatsDeltaInWorker(jobs, { days, timeZone, now })
+    if (deltas === undefined) {
+      deltas = []
+      for (const job of jobs) {
+        const scanned = await scanDeltaStatsCore(job.file, job.offset, { days, timeZone, now })
+        if (scanned === undefined) return undefined
+        deltas.push(scanned)
+      }
+    }
+    if (deltas.length !== jobs.length) return undefined
+    for (let index = 0; index < jobs.length; index += 1) {
+      const scanned = deltas[index]
+      mergeCoreIntoState(entry.state, scanned.core)
+      entry.files.set(jobs[index].file, scanned.stamp)
+    }
+  }
+  const core = finalizeStatsState(entry.state, files.length, { timeZone, labels, now })
+  const bytes = estimateCoreBytes(core)
+  incrementalBytes += bytes - entry.bytes
+  entry.bytes = bytes
+  trimIncremental()
+  return core
+}
+
+/** Run the cold aggregate in a worker, falling back when workers are unavailable. */
+/**
+ * @param {string[]} files
+ * @param {{ days: number, timeZone: string, now: number }} options
+ * @returns {Promise<AggregateInput | undefined>}
+ */
+async function runStatsCoreInWorker(files, options) {
+  /** @type {typeof import('node:worker_threads').Worker | undefined} */
+  let Worker
+  try {
+    const workerThreads = await import('node:worker_threads')
+    Worker = workerThreads.Worker
+  } catch {
+    return undefined
+  }
+  if (typeof Worker !== 'function') return undefined
+  return await new Promise((resolve) => {
+    let settled = false
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer
+    /** @type {import('node:worker_threads').Worker | undefined} */
+    let worker
+    const finish = (/** @type {AggregateInput | undefined} */ value) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      try {
+        worker?.terminate()
+      } catch {
+        /* best effort */
+      }
+      resolve(value)
+    }
+    try {
+      worker = new Worker(new URL('./stats-worker.js', import.meta.url), {
+        workerData: { files, options },
+        execArgv: [],
+      })
+    } catch {
+      finish(undefined)
+      return
+    }
+    timer = setTimeout(() => finish(undefined), WORKER_TIMEOUT_MS)
+    worker.once('message', (/** @type {any} */ message) => {
+      if (message !== null && typeof message === 'object' && message.ok === true && message.core) {
+        const core = /** @type {AggregateInput} */ (message.core)
+        core.dayOf = dayFormatter(core.timeZone)
+        finish(core)
+      } else {
+        finish(undefined)
+      }
+    })
+    worker.once('error', () => finish(undefined))
+    worker.once('exit', () => finish(undefined))
   })
+}
+
+/** Run appended-byte deltas in a worker; returns undefined on timeout/failure. */
+/**
+ * @param {Array<{ file: string, offset: number }>} jobs
+ * @param {{ days: number, timeZone: string, now: number }} options
+ * @returns {Promise<Array<{ core: AggregateInput, stamp: any }> | undefined>}
+ */
+async function runStatsDeltaInWorker(jobs, options) {
+  if (jobs.length === 0) return []
+  /** @type {typeof import('node:worker_threads').Worker | undefined} */
+  let Worker
+  try {
+    const workerThreads = await import('node:worker_threads')
+    Worker = workerThreads.Worker
+  } catch {
+    return undefined
+  }
+  if (typeof Worker !== 'function') return undefined
+  return await new Promise((resolve) => {
+    let settled = false
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer
+    /** @type {import('node:worker_threads').Worker | undefined} */
+    let worker
+    const finish = (/** @type {any[] | undefined} */ value) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      try {
+        worker?.terminate()
+      } catch {
+        /* best effort */
+      }
+      resolve(value)
+    }
+    try {
+      worker = new Worker(new URL('./stats-worker.js', import.meta.url), {
+        workerData: { mode: 'delta', jobs, options },
+        execArgv: [],
+      })
+    } catch {
+      finish(undefined)
+      return
+    }
+    timer = setTimeout(() => finish(undefined), WORKER_TIMEOUT_MS)
+    worker.once('message', (/** @type {any} */ message) => {
+      if (message !== null && typeof message === 'object' && message.ok === true && Array.isArray(message.results)) {
+        for (const result of message.results) {
+          if (result?.core && typeof result.core.timeZone === 'string') {
+            result.core.dayOf = dayFormatter(result.core.timeZone)
+          }
+        }
+        finish(message.results)
+      } else {
+        finish(undefined)
+      }
+    })
+    worker.once('error', () => finish(undefined))
+    worker.once('exit', () => finish(undefined))
+  })
+}
+
+/**
+ * Fold every log file into the public statistics payload.
+ *
+ * @param {string[]} files - log paths, oldest first.
+ * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number, keywordFilter?: string }} [options] -
+ *   window, timezone, clock, distinct-key cap (tests lower it), and an optional
+ *   keyword filter applied to the full retained keyword table.
+ * @returns {Promise<AggregateResult>} statistics payload.
+ */
+export async function aggregateLogs(files, options = {}) {
+  const core = await aggregateStatsCore(files, options)
+  return shapeResult({ ...core, keywordFilter: normalizeKeywordFilter(options.keywordFilter) })
 }
 
 /** Rank map entries by descending count, then ascending key. */
@@ -1003,6 +1890,12 @@ function durationSummary(values) {
 
 /** @param {AggregateInput} result @returns {AggregateResult} */
 function shapeResult(result) {
+  const citationSessions = [...result.citationSessions.values()]
+  const citationCited = citationSessions.reduce((sum, entry) => sum + entry.cited, 0)
+  const citationReturned = citationSessions.reduce((sum, entry) => sum + entry.returned, 0)
+  const hasWindowKeys = result.windowSourceKeys.size > 0 || result.windowCitedKeys.size > 0
+  const windowCited = hasWindowKeys ? result.windowCitedKeys.size : result.turnCited
+  const windowReturned = hasWindowKeys ? result.windowSourceKeys.size : result.turnReturned
   return {
     keywordFilter: result.keywordFilter,
     timeZone: result.timeZone,
@@ -1077,6 +1970,7 @@ function shapeResult(result) {
       funnel: {
         searches: result.totals.calls,
         sources: result.totals.sources,
+        cited: windowCited,
         fetches: result.fetchCalls,
         fetchSucceeded: result.fetchCalls - result.fetchFailed,
       },
@@ -1163,12 +2057,19 @@ async function signatureOf(files) {
   return parts.join('|')
 }
 
-/** @param {string} key @param {AggregateResult} value */
+/** @param {string} key @param {AggregateInput} value */
 function remember(key, value) {
-  cache.set(key, { at: Date.now(), value })
-  while (cache.size > CACHE_MAX_ENTRIES) {
+  const bytes = estimateCoreBytes(value)
+  const previous = cache.get(key)
+  if (previous !== undefined) cacheBytes -= previous.bytes
+  cache.set(key, { at: Date.now(), value, bytes })
+  cacheBytes += bytes
+  while (cache.size > CACHE_MAX_ENTRIES || cacheBytes > CACHE_MAX_BYTES) {
     const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+    if (oldest === undefined) break
+    const entry = cache.get(oldest)
+    if (entry !== undefined) cacheBytes -= entry.bytes
+    cache.delete(oldest)
   }
 }
 
@@ -1216,30 +2117,67 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
       })
       return
     }
-    const files = await listLogFiles(getFile())
+    const activeFile = getFile()
+    const files = await listLogFiles(activeFile)
     const signature = await signatureOf(files)
-    const key = `${days}|${timeZone}|${keywordFilter}|${signature}`
+    const now = Date.now()
+    const labels = buildDayWindow(timeZone, days, now)
+    const windowKey = `${days}|${timeZone}|${labels[0]}|${labels[labels.length - 1]}`
+    const persistKey = activeFile + '|' + windowKey
+    // The filter is applied after the scan: changing q reuses the same core.
+    const key = `${windowKey}|${signature}`
     const hit = cache.get(key)
-    let value
+    let core
     if (!refresh && hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) {
-      value = hit.value
+      core = hit.value
     } else {
       // A burst of panels opening at once must not launch one full scan per
       // request. The first miss owns the work; the rest await the same result.
       let pending = inFlight.get(key)
       if (pending === undefined) {
-        pending = aggregateLogs(files, { days, timeZone, keywordFilter })
-          .then((result) => {
-            remember(key, result)
-            return result
-          })
+        pending = (async () => {
+          let result
+          if (!refresh && !incrementalCache.has(windowKey) && !persistentLoaded.has(persistKey)) {
+            persistentLoaded.add(persistKey)
+            const persisted = await loadPersistedIncremental(activeFile, windowKey)
+            if (persisted !== undefined) {
+              incrementalCache.set(windowKey, persisted)
+              incrementalBytes += persisted.bytes
+              trimIncremental()
+            }
+          }
+          if (!refresh) {
+            const incremental = incrementalCache.get(windowKey)
+            if (incremental !== undefined) {
+              try {
+                result = await updateIncremental(incremental, files, timeZone, days, labels, now)
+              } catch {
+                result = undefined
+              }
+              if (result === undefined) forgetIncremental(windowKey)
+            }
+          }
+          if (result === undefined) {
+            result = await runStatsCoreInWorker(files, { days, timeZone, now })
+            if (result === undefined) {
+              result = await aggregateStatsCore(files, { days, timeZone, now })
+            }
+            await seedIncremental(windowKey, result, files, timeZone, days)
+          }
+          const entry = incrementalCache.get(windowKey)
+          if (entry !== undefined) schedulePersistIncremental(activeFile, windowKey, entry)
+          remember(key, result)
+          if (!refresh) void prewarmNextWindow(activeFile, files, days, timeZone, now)
+          return result
+        })()
           .finally(() => {
             inFlight.delete(key)
           })
         inFlight.set(key, pending)
       }
-      value = await pending
+      core = await pending
     }
+    const value = shapeResult({ ...core, keywordFilter })
     if (format === 'json') {
       // A snapshot is the bare statistics value, not the route envelope, so
       // it can be archived and compared directly.

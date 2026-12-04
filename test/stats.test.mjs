@@ -5,7 +5,7 @@
  *   node test/stats.test.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -53,6 +53,7 @@ await writeFile(
         sessionId: 's1',
         sourceCount: 3,
         durationMs: 100,
+        executeMs: 80,
         sources: [
           { url: 'https://example.com/a', title: 'Example' },
           { url: 'https://docs.example.org/b', title: 'Docs' },
@@ -62,6 +63,7 @@ await writeFile(
         sessionId: 's1',
         sourceCount: 2,
         durationMs: 5000,
+        executeMs: 4000,
         truncated: true,
       }),
       {
@@ -82,6 +84,7 @@ await writeFile(
         url: 'https://example.test/',
         ok: true,
         durationMs: 200,
+        executeMs: 20,
       },
       'not json',
       '',
@@ -250,6 +253,7 @@ assert.equal(shanghai.totals.calls, 4, 'search calls stay search-only')
 assert.deepEqual(shanghai.quality.funnel, {
   searches: 4,
   sources: 6,
+  cited: 0,
   fetches: 1,
   fetchSucceeded: 1,
 })
@@ -483,6 +487,12 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(payload.value.keywordFilter, 'route b')
   assert.deepEqual(payload.value.keywords.queries.items, [{ text: 'Route B', count: 1 }])
   assert.equal(payload.value.totals.calls, 3, 'totals stay unfiltered')
+
+  const second = await get({ rawQuery: `?days=7&q=${encodeURIComponent('ROUTE A')}` })
+  assert.equal(second.status, 200)
+  assert.equal(second.payload.value.keywordFilter, 'route a')
+  assert.deepEqual(second.payload.value.keywords.queries.items, [{ text: 'Route A', count: 1 }])
+  assert.equal(second.payload.value.totals.calls, 3)
 }
 
 {
@@ -610,6 +620,17 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
 // No inject() means the route is a no-op (plugin without a web server).
 {
   installStatsRoute({ inject: undefined }, () => logFile)
+}
+
+// The incremental state is persisted next to the active log after the
+// debounce window, so a restart can reuse the file offsets and aggregates.
+{
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  const sidecar = JSON.parse(await readFile(routeFile + '.stats-index.json', 'utf8'))
+  assert.equal(sidecar.v, 1)
+  assert.equal(typeof sidecar.windowKey, 'string')
+  assert.ok(sidecar.state.totals.calls >= 3)
+  assert.ok(Array.isArray(sidecar.state.buckets))
 }
 
 await rm(tmpDir, { recursive: true, force: true })
