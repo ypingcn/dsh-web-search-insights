@@ -48,8 +48,8 @@ export const STATS_TOP_HOSTS = 20
 /** Fetch error codes returned in the ranking. */
 export const STATS_TOP_ERRORS = 10
 
-/** Source hosts returned in the quality ranking. */
-export const STATS_TOP_SOURCE_HOSTS = 20
+/** Source hosts returned in the quality ranking; the UI pages the full list. */
+export const STATS_TOP_SOURCE_HOSTS = Number.MAX_SAFE_INTEGER
 
 /** Calls at or above this duration count as slow in the quality block. */
 export const STATS_SLOW_CALL_MS = 3_000
@@ -225,6 +225,14 @@ const CACHE_MAX_ENTRIES = 8
  *     p95: number,
  *     slowCalls: number,
  *     thresholdMs: number,
+ *   },
+ *   citation: {
+ *     turns: number,
+ *     sessions: number,
+ *     cited: number,
+ *     returned: number,
+ *     rate: number,
+ *     window: { cited: number, returned: number, rate: number },
  *   },
  * }} quality
  */
@@ -1986,7 +1994,25 @@ function shapeResult(result) {
         host,
         count,
       })),
-      duration: durationSummary(result.durations),
+      duration: /** @type {any} */ ({
+        ...durationSummary(result.durations),
+        calls: [...result.durationCalls].sort(
+          (left, right) => right.ms - left.ms || left.ts.localeCompare(right.ts),
+        ),
+      }),
+      citation: {
+        turns: result.turnSummaries,
+        sessions: citationSessions.length,
+        cited: citationCited,
+        returned: citationReturned,
+        rate:
+          citationReturned === 0 ? 0 : Math.min(1, citationCited / citationReturned),
+        window: {
+          cited: windowCited,
+          returned: windowReturned,
+          rate: windowReturned === 0 ? 0 : Math.min(1, windowCited / windowReturned),
+        },
+      },
     },
   }
 }

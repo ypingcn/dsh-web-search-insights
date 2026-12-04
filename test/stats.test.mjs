@@ -267,10 +267,82 @@ assert.deepEqual(
   { 'example.com': 1, 'docs.example.org': 1 },
 )
 assert.equal(shanghai.quality.duration.samples, 3)
-assert.equal(shanghai.quality.duration.avg, 1767)
-assert.equal(shanghai.quality.duration.p50, 200)
-assert.equal(shanghai.quality.duration.p95, 5000)
+assert.equal(shanghai.quality.duration.avg, 1367)
+assert.equal(shanghai.quality.duration.p50, 80)
+assert.equal(shanghai.quality.duration.p95, 4000)
 assert.equal(shanghai.quality.duration.slowCalls, 1)
+assert.equal(shanghai.quality.duration.calls.length, 3)
+assert.deepEqual(
+  shanghai.quality.duration.calls.map((call) => call.ms),
+  [4000, 80, 20],
+  'duration calls are sorted slowest first',
+)
+assert.equal(shanghai.quality.duration.calls[0].tool, 'web_search')
+
+// --- Turn summaries provide cross-session citation rates ---
+{
+  const turnFile = join(tmpDir, 'turns.jsonl')
+  await writeFile(
+    turnFile,
+    jsonl([
+      {
+        v: 1,
+        ts: '2026-01-02T04:00:00.000Z',
+        tool: 'turn',
+        kind: 'turn',
+        sessionId: 'cite-session',
+        turn: 1,
+        searches: 1,
+        returned: 2,
+        cited: 1,
+        sourceKeys: ['a', 'b'],
+        citedKeys: ['a'],
+        sessionCited: 1,
+        sessionReturned: 2,
+      },
+      {
+        v: 1,
+        ts: '2026-01-02T04:05:00.000Z',
+        tool: 'turn',
+        kind: 'turn',
+        sessionId: 'cite-session',
+        turn: 2,
+        searches: 2,
+        returned: 3,
+        cited: 3,
+        sourceKeys: ['b', 'c', 'd'],
+        citedKeys: ['a', 'b', 'c'],
+        sessionCited: 3,
+        sessionReturned: 5,
+      },
+      {
+        v: 1,
+        ts: '2026-01-02T04:10:00.000Z',
+        tool: 'turn',
+        kind: 'turn',
+        sessionId: 'other-session',
+        turn: 1,
+        searches: 1,
+        returned: 2,
+        cited: 1,
+        sourceKeys: ['e', 'f'],
+        citedKeys: ['e'],
+        sessionCited: 1,
+        sessionReturned: 2,
+      },
+    ]),
+  )
+  const citation = await aggregateLogs([turnFile], { days: 7, timeZone: 'UTC', now })
+  assert.equal(citation.quality.citation.turns, 3)
+  assert.equal(citation.quality.citation.sessions, 2)
+  assert.equal(citation.quality.citation.cited, 4, 'the latest turn of a session wins')
+  assert.equal(citation.quality.citation.returned, 7)
+  assert.ok(Math.abs(citation.quality.citation.rate - 4 / 7) < 1e-9)
+  assert.equal(citation.quality.citation.window.cited, 4, 'citation keys are deduplicated across turns')
+  assert.equal(citation.quality.citation.window.returned, 6, 'source keys are deduplicated across turns')
+  assert.ok(Math.abs(citation.quality.citation.window.rate - 4 / 6) < 1e-9)
+  assert.equal(citation.quality.funnel.cited, 4)
+}
 
 // --- web_fetch metrics: outcomes, statuses, hosts, and error codes ---
 const fetchFile = join(tmpDir, 'fetch.jsonl')
