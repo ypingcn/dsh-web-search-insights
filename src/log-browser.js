@@ -12,7 +12,7 @@
  * @module dsh-web-search-insights/log-browser
  */
 import { createReadStream } from 'node:fs'
-import { open, stat } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { getErrorCode, getRouteRejection } from './quick-search.js'
 import { dayFormatter, listLogFiles, resolveTimeZone } from './stats.js'
@@ -29,18 +29,43 @@ const MAX_LIMIT = 500
 /** Bytes read per backward chunk when tailing the newest page. */
 const TAIL_CHUNK_BYTES = 64 * 1024
 
-/** Largest newest-first offset kept in memory for a single-pass page read. */
-const MAX_RETAINED_RECORDS = 100_000
-
 /** Total-count cache lifetime for an unchanged file signature. */
 const TOTAL_CACHE_TTL_MS = 30_000
 
 /** Total-count cache entries kept before evicting the oldest. */
 const TOTAL_CACHE_MAX_ENTRIES = 16
 
+/** Match-index cache lifetime for an unchanged file signature. */
+const INDEX_CACHE_TTL_MS = 60_000
+
+/** Match-index entries kept before evicting the oldest. */
+const INDEX_CACHE_MAX_ENTRIES = 8
+
+/** Estimated byte budget for retained match indexes. */
+const INDEX_MAX_BYTES = 16 * 1024 * 1024
+
 /** Newest-first total counts keyed by filters and file signature. */
 /** @type {Map<string, { at: number, total: number }>} */
 const totalCache = new Map()
+
+/**
+ * Byte offsets of matching records, one flat triple per match. A compact
+ * index makes every page a small read instead of a full log scan.
+ * @typedef {object} LogIndex
+ * @property {number} at
+ * @property {number} bytes
+ * @property {string[]} files
+ * @property {number[]} fileIndexes
+ * @property {number[]} starts
+ * @property {number[]} lengths
+ */
+
+/** Match indexes keyed by filters and file signature. */
+/** @type {Map<string, LogIndex>} */
+const indexCache = new Map()
+
+/** Estimated bytes retained by the match-index cache. */
+let indexCacheBytes = 0
 
 /** Tools accepted by the `tool` filter. */
 const FILTER_TOOLS = new Set(['web_search', 'web_fetch'])
@@ -73,6 +98,8 @@ const CSV_COLUMNS = [
   'body_kind',
   'content_length',
   'duration_ms',
+  'queue_ms',
+  'execute_ms',
   'turn',
   'final_url',
 ]
@@ -366,79 +393,137 @@ async function readNewestPage(files, filter, limit) {
 }
 
 /**
- * One forward pass: count all matches and retain the last `offset + limit`
- * records in a ring buffer, then slice out the requested page.
+ * Build a byte-offset index for one filter and file signature.
+ * Each file is read once; later pages seek directly to the matching lines.
  *
  * @param {string[]} files
  * @param {ReturnType<typeof buildFilter>} filter
- * @param {number} offset
- * @param {number} limit
- * @returns {Promise<{ records: any[], total: number }>}
+ * @returns {Promise<LogIndex>}
  */
-async function scanPage(files, filter, offset, limit) {
-  const retain = Math.max(0, offset + limit)
-  if (retain > MAX_RETAINED_RECORDS) return scanPageTwoPass(files, filter, offset, limit)
-
-  let total = 0
-  /** @type {Array<Record<string, any>>} */
-  const ring = retain > 0 ? new Array(retain) : []
-  for (const file of files) {
-    await scanLogFile(file, (record) => {
-      if (!recordMatches(record, filter)) return
-      total += 1
-      if (retain > 0) ring[(total - 1) % retain] = record
-    })
+async function buildLogIndex(files, filter) {
+  /** @type {number[]} */
+  const fileIndexes = []
+  /** @type {number[]} */
+  const starts = []
+  /** @type {number[]} */
+  const lengths = []
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
+    let buffer
+    try {
+      buffer = await readFile(files[fileIndex])
+    } catch {
+      continue
+    }
+    let start = 0
+    while (start < buffer.length) {
+      let end = buffer.indexOf(0x0a, start)
+      if (end === -1) end = buffer.length
+      if (end > start) {
+        const record = parseRecord(buffer.subarray(start, end).toString('utf8'))
+        if (record !== undefined && recordMatches(record, filter)) {
+          fileIndexes.push(fileIndex)
+          starts.push(start)
+          lengths.push(end - start)
+        }
+      }
+      start = end + 1
+    }
   }
+  return {
+    at: Date.now(),
+    bytes: 1024 + files.length * 512 + fileIndexes.length * 24,
+    files: [...files],
+    fileIndexes,
+    starts,
+    lengths,
+  }
+}
 
-  const count = Math.min(total, retain)
-  const start = retain > 0 && total > retain ? total % retain : 0
-  /** @type {Array<Record<string, any>>} */
-  const kept = []
-  for (let index = 0; index < count; index += 1) kept.push(ring[(start + index) % retain])
-
-  const end = Math.max(0, total - offset)
-  const pageStart = Math.max(0, end - limit)
-  const keptStart = total - count
-  const from = Math.max(0, pageStart - keptStart)
-  const to = Math.max(0, Math.min(count, end - keptStart))
-  const records = kept.slice(from, to)
-  records.reverse()
-  return { records, total }
+/** Remember an index and evict the oldest entry. @param {string} key @param {LogIndex} index */
+function rememberIndex(key, index) {
+  const previous = indexCache.get(key)
+  if (previous !== undefined) indexCacheBytes -= previous.bytes
+  indexCache.set(key, index)
+  indexCacheBytes += index.bytes
+  while (indexCache.size > INDEX_CACHE_MAX_ENTRIES || indexCacheBytes > INDEX_MAX_BYTES) {
+    const oldest = indexCache.keys().next().value
+    if (oldest === undefined) break
+    const entry = indexCache.get(oldest)
+    if (entry !== undefined) indexCacheBytes -= entry.bytes
+    indexCache.delete(oldest)
+  }
 }
 
 /**
- * Correctness fallback for an offset too large to buffer. This path scans
- * twice; the normal UI range stays on the single-pass ring buffer.
- *
+ * Return a fresh match index or build one.
+ * @param {string} key
  * @param {string[]} files
  * @param {ReturnType<typeof buildFilter>} filter
+ * @returns {Promise<LogIndex>}
+ */
+async function getLogIndex(key, files, filter) {
+  const cached = indexCache.get(key)
+  if (cached !== undefined && Date.now() - cached.at < INDEX_CACHE_TTL_MS) return cached
+  const index = await buildLogIndex(files, filter)
+  rememberIndex(key, index)
+  return index
+}
+
+/**
+ * Read one newest-first page from the index. Only the files touched by this
+ * page are read, and each is read once.
+ *
+ * @param {LogIndex} index
  * @param {number} offset
  * @param {number} limit
  * @returns {Promise<{ records: any[], total: number }>}
  */
-async function scanPageTwoPass(files, filter, offset, limit) {
-  let total = 0
-  for (const file of files) {
-    await scanLogFile(file, (record) => {
-      if (recordMatches(record, filter)) total += 1
-    })
-  }
+async function readIndexPage(index, offset, limit) {
+  const total = index.starts.length
   const end = Math.max(0, total - offset)
   const start = Math.max(0, end - limit)
   /** @type {Array<Record<string, any>>} */
   const records = []
-  let index = 0
-  for (const file of files) {
-    if (index >= end) break
-    await scanLogFile(file, (record) => {
-      if (index >= end) return false
-      if (!recordMatches(record, filter)) return
-      if (index >= start) records.push(record)
-      index += 1
-      return index < end
-    })
+  /** @type {Map<number, import('node:fs/promises').FileHandle>} */
+  const handles = new Map()
+  try {
+    for (let position = end - 1; position >= start; position -= 1) {
+      const fileIndex = index.fileIndexes[position]
+      let handle = handles.get(fileIndex)
+      if (handle === undefined) {
+        try {
+          handle = await open(index.files[fileIndex], 'r')
+        } catch {
+          continue
+        }
+        handles.set(fileIndex, handle)
+      }
+      const length = index.lengths[position]
+      const buffer = Buffer.allocUnsafe(length)
+      let read = 0
+      while (read < length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          read,
+          length - read,
+          index.starts[position] + read,
+        )
+        if (bytesRead === 0) break
+        read += bytesRead
+      }
+      if (read !== length) continue
+      const record = parseRecord(buffer.subarray(0, read).toString('utf8'))
+      if (record !== undefined) records.push(record)
+    }
+  } finally {
+    for (const handle of handles.values()) {
+      try {
+        await handle.close()
+      } catch {
+        /* a vanished file is not a page failure */
+      }
+    }
   }
-  records.reverse()
   return { records, total }
 }
 
@@ -486,7 +571,8 @@ async function readLogPage(file, filter, offset, limit) {
     }
   }
 
-  const result = await scanPage(files, filter, offset, limit)
+  const index = await getLogIndex(key, files, filter)
+  const result = await readIndexPage(index, offset, limit)
   rememberTotal(key, result.total)
   return result
 }
@@ -499,6 +585,8 @@ async function readLogPage(file, filter, offset, limit) {
  * @returns {boolean}
  */
 function recordMatches(record, filter) {
+  // Turn summaries are internal statistics rows, not audit-log entries.
+  if (record.tool === 'turn') return false
   if (filter.tool !== '' && record.tool !== filter.tool) return false
   if (filter.status === 'ok' && record.ok === false) return false
   if (filter.status === 'failed' && record.ok !== false) return false
@@ -701,6 +789,8 @@ function csvRow(record) {
     record.bodyKind,
     Number.isFinite(record.contentLength) ? record.contentLength : '',
     Number.isFinite(record.durationMs) ? record.durationMs : '',
+    Number.isFinite(record.queueMs) ? record.queueMs : '',
+    Number.isFinite(record.executeMs) ? record.executeMs : '',
     Number.isInteger(record.turn) ? record.turn : '',
     record.finalUrl,
   ]

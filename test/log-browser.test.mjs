@@ -157,6 +157,20 @@ const records = [
     ok: false,
     error: { name: 'Error', message: 'provider exploded', code: 'WEB_PROVIDER_ERROR' },
   },
+  {
+    v: 1,
+    ts: '2026-01-01T00:00:04.000Z',
+    tool: 'turn',
+    kind: 'turn',
+    sessionId: 'session-1',
+    turn: 1,
+    searches: 2,
+    returned: 2,
+    cited: 1,
+    local: 1,
+    fetches: 0,
+    fetchFailed: 0,
+  },
 ]
 
 await mkdir(tmpDir, { recursive: true })
@@ -481,6 +495,8 @@ await writeFile(
       ok: false,
       error: { code: 'TIMEOUT', name: 'Error', message: 'took, too long' },
       durationMs: 12,
+      queueMs: 4,
+      executeMs: 8,
       turn: 3,
       finalUrl: 'https://example.com/final',
     },
@@ -498,7 +514,7 @@ installLogBrowserRoute(fakeCtx, () => csvFile)
   assert.ok(csv.body.startsWith('\uFEFF'), 'UTF-8 BOM keeps CJK readable in spreadsheet apps')
   assert.ok(
     csv.body.includes(
-      'timestamp,tool,ok,session_id,provider,model,call_id,root_call_id,queries,url,hosts,status_code,source_count,truncated,error_code,error_name,error_message,body_kind,content_length,duration_ms,turn,final_url',
+      'timestamp,tool,ok,session_id,provider,model,call_id,root_call_id,queries,url,hosts,status_code,source_count,truncated,error_code,error_name,error_message,body_kind,content_length,duration_ms,queue_ms,execute_ms,turn,final_url',
     ),
     'the header names every exported column',
   )
@@ -506,7 +522,10 @@ installLogBrowserRoute(fakeCtx, () => csvFile)
   assert.ok(csv.body.includes('example.com'), 'hosts are flattened and www. is normalized')
   assert.ok(csv.body.includes('TIMEOUT'))
   assert.ok(csv.body.includes('"took, too long"'), 'commas are quoted')
-  assert.ok(csv.body.includes('12,3,https://example.com/final'), 'timing, turn, and redirect fields are exported')
+  assert.ok(
+    csv.body.includes('12,4,8,3,https://example.com/final'),
+    'total/queue/execute timing, turn, and redirect fields are exported',
+  )
   assert.equal(csv.body.split('\r\n').filter(Boolean).length, 3, 'header plus two records')
 }
 
