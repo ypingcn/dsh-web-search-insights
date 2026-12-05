@@ -178,12 +178,31 @@ export interface JsonlWriterOptions {
   retentionDays?: number
 }
 
+/** Counters exposed by the audit writer, surfaced by the stats route. */
+export interface JsonlWriterStats {
+  /** Records appended successfully. */
+  writes: number
+  /** Every failed operation (append, serialize, rotate, fsync). */
+  failures: number
+  /** Records confirmed lost (serialization or append failure). */
+  dropped: number
+  /** Successful rotations. */
+  rotations: number
+  /** Current active log path. */
+  file: string
+}
+
 export declare class JsonlWriter {
   constructor(file: string, logger?: JsonlWriterLogger, options?: JsonlWriterOptions)
   readonly file: string
   configure(options?: JsonlWriterOptions): void
   append(record: WebInsightLogRecord | Record<string, unknown>): void
+  /** Counters for diagnostics. */
+  stats(): JsonlWriterStats
+  /** Wait for every queued append, including ones queued while waiting. */
   flush(): Promise<void>
+  /** Flush, then ask the filesystem to persist the active file (best effort). */
+  drain(): Promise<void>
 }
 
 export declare const webSearchInsightsDefinition: {
@@ -209,6 +228,8 @@ export declare function installLogBrowserRoute(
 export interface QuickSearchRouteOptions {
   timeoutMs?: number
   maxConcurrent?: number
+  /** Global token bucket; a positive capacity/window enables throttling. */
+  rateLimit?: { capacity?: number; windowMs?: number }
 }
 
 export declare const QUICK_SEARCH_PATH: '/api/dsh-web-search-insights/quick-search'
@@ -315,13 +336,18 @@ export interface SearchStats {
     fetchSuccessRate: number
     sourceHosts: SearchStatsFetchHost[]
     duration: {
+      /** Exact number of calls that reported a duration. */
       samples: number
+      /** Duration samples backing the percentiles (bounded reservoir). */
+      retainedSamples: number
       avg: number
       p50: number
       p95: number
       slowCalls: number
       thresholdMs: number
       calls: Array<{ tool: string; ts: string; ms: number; label: string }>
+      /** True when `calls` is capped and `samples` is larger. */
+      callsTruncated: boolean
     }
     citation: {
       turns: number
@@ -336,6 +362,8 @@ export interface SearchStats {
       }
     }
   }
+  /** Audit-writer health; present when the host exposes it. */
+  writer?: JsonlWriterStats
 }
 
 export declare const STATS_PATH: '/api/dsh-web-search-insights/stats'
@@ -359,4 +387,5 @@ export declare function installStatsRoute(
   ctx: Context,
   getFile: () => string,
   isEnabled?: () => boolean,
+  getWriterHealth?: () => JsonlWriterStats | undefined,
 ): void
