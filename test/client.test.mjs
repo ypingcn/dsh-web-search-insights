@@ -1452,6 +1452,18 @@ const manyText = JSON.stringify(manyPanel)
 assert.equal((manyText.match(/"className":"wsl-card"/g) ?? []).length, 20, 'session mode renders one page')
 assert.match(manyText, /加载更多（剩余 10 轮）/)
 
+// The details overlay uses the browser's modal focus and dismissal semantics.
+stateOverrides.set(null, 'hosts')
+const dialogTree = statsPane.component({ t })
+stateOverrides.clear()
+const detailsDialog = elementsOfType(dialogTree, 'dialog')[0]
+assert.ok(detailsDialog, 'details use a native dialog rather than a visual-only modal')
+assert.equal(detailsDialog.props.role, undefined)
+assert.equal(detailsDialog.props['aria-modal'], undefined)
+assert.equal(detailsDialog.props.closedby, 'any')
+assert.ok(detailsDialog.props['aria-labelledby'])
+assert.equal(elementsOfType(detailsDialog, 'button')[0].props.autoFocus, true)
+
 // The quick-search view follows the `quickSearchView` switch.
 {
   const offRegistrations = []
