@@ -6,6 +6,15 @@
  * do not enter the JSONL audit log or the session statistics, and they never
  * call a model.
  *
+ * Abuse gates, in order: the route 404s when the view is switched off or the
+ * plugin is disabled; the host connection service authenticates the request;
+ * malformed bodies are rejected; a global token bucket (30 searches per minute)
+ * answers 429 with a `retry-after` header; and only then does the request take
+ * one of the concurrency slots. A slot is normally released when the provider
+ * settles, but a provider that ignores the abort signal is given one extra
+ * timeout window before the slot is reclaimed anyway, so a wedged provider can
+ * never permanently exhaust the route.
+ *
  * @module dsh-web-search-insights/quick-search
  */
 
@@ -23,6 +32,12 @@ export const QUICK_SEARCH_TIMEOUT_MS = 15_000
 
 /** Concurrent provider calls allowed per host process. */
 export const QUICK_SEARCH_MAX_CONCURRENT = 4
+
+/** Searches allowed by the global token bucket before it throttles. */
+export const QUICK_SEARCH_RATE_CAPACITY = 30
+
+/** Time needed to refill the token bucket completely. */
+export const QUICK_SEARCH_RATE_WINDOW_MS = 60_000
 
 /** Longest accepted keyword, in characters. */
 const QUERY_MAX_CHARS = 500
@@ -86,16 +101,56 @@ function isClosed(response) {
  * @param {import('node:http').ServerResponse} response
  * @param {number} status
  * @param {unknown} payload
+ * @param {Record<string, string | number>} [headers] - extra response headers.
  */
-function sendJson(response, status, payload) {
+function sendJson(response, status, payload, headers = {}) {
   if (isClosed(response)) return
   const body = JSON.stringify(payload)
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(body),
+    ...headers,
   })
   response.end(body)
+}
+
+/**
+ * @typedef {object} TokenBucket
+ * @property {number} capacity - burst size and full-refill token count.
+ * @property {number} windowMs - time to refill from empty to full.
+ * @property {number} tokens - currently available tokens.
+ * @property {number} updatedAt - epoch milliseconds of the last refill.
+ */
+
+/**
+ * @param {number} capacity - tokens available after a full refill.
+ * @param {number} windowMs - milliseconds to refill the whole bucket.
+ * @returns {TokenBucket} a full bucket.
+ */
+function createTokenBucket(capacity, windowMs) {
+  return { capacity, windowMs, tokens: capacity, updatedAt: Date.now() }
+}
+
+/**
+ * Refill lazily, then take one token.
+ *
+ * @param {TokenBucket} bucket - shared bucket; mutated in place.
+ * @param {number} now - current epoch milliseconds.
+ * @returns {number | undefined} seconds until a token is available, or
+ *   `undefined` when the token was taken (zero capacity means no limiting).
+ */
+function takeToken(bucket, now) {
+  if (bucket.capacity <= 0 || bucket.windowMs <= 0) return undefined
+  const perMs = bucket.capacity / bucket.windowMs
+  bucket.tokens = Math.min(bucket.capacity, bucket.tokens + (now - bucket.updatedAt) * perMs)
+  bucket.updatedAt = now
+  if (bucket.tokens >= 1) {
+    bucket.tokens -= 1
+    return undefined
+  }
+  // Round up so the advertised wait never undercuts the real refill time.
+  return Math.max(1, Math.ceil((1 - bucket.tokens) / perMs / 1000))
 }
 
 /**
@@ -157,8 +212,13 @@ export function readQuickSearchRequest(body) {
  * @param {() => boolean} isEnabled - live master-switch getter.
  * @param {any} request - incoming request.
  * @param {any} response - outgoing response.
- * @param {{ timeoutMs: number, maxConcurrent: number, gate: { active: number } }} limits -
- *   per-route timeout, concurrency cap, and its shared counter.
+ * @param {{
+ *   timeoutMs: number,
+ *   maxConcurrent: number,
+ *   gate: { active: number },
+ *   bucket: TokenBucket,
+ * }} limits - per-route timeout, concurrency cap, its shared counter, and the
+ *   shared rate-limit bucket.
  */
 async function handleQuickSearch(web, connection, isEnabled, request, response, limits) {
   if (isClosed(response)) return
@@ -197,6 +257,27 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
     sendJson(response, 400, { ok: false, error: { code: 'BAD_REQUEST', message: parsed.error } })
     return
   }
+  // Authentication and validation happen first, so rejected requests never
+  // spend a token and a throttled request never occupies a concurrency slot.
+  const retryAfterSeconds = takeToken(limits.bucket, Date.now())
+  if (retryAfterSeconds !== undefined) {
+    sendJson(
+      response,
+      429,
+      {
+        ok: false,
+        error: {
+          code: 'TOO_MANY_REQUESTS',
+          message: `at most ${limits.bucket.capacity} searches per ${Math.max(
+            1,
+            Math.round(limits.bucket.windowMs / 1000),
+          )}s`,
+        },
+      },
+      { 'retry-after': String(retryAfterSeconds) },
+    )
+    return
+  }
   if (limits.gate.active >= limits.maxConcurrent) {
     sendJson(response, 429, {
       ok: false,
@@ -211,8 +292,23 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
 
   const controller = new AbortController()
   let timedOut = false
+  /** Whether the slot has been returned; guards the timeout grace path. */
+  let released = false
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let graceTimer
+  // Idempotent: whichever path gets here first (provider settle or timeout
+  // grace) returns the slot, and the other becomes a no-op.
+  const releaseSlot = () => {
+    if (released) return
+    released = true
+    if (graceTimer !== undefined) {
+      clearTimeout(graceTimer)
+      graceTimer = undefined
+    }
+    limits.gate.active -= 1
+  }
   // A prematurely closed response means nobody is listening any more; abort the
   // provider call instead of letting it finish into a dead socket.
   const onClose = () => {
@@ -225,6 +321,11 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
       timer = setTimeout(() => {
         timedOut = true
         controller.abort()
+        // Some providers ignore the abort signal. Wait one more timeout window
+        // for them to settle, then reclaim the slot so the route cannot wedge.
+        // The unref'd timer never keeps the host process alive.
+        graceTimer = setTimeout(releaseSlot, limits.timeoutMs)
+        graceTimer.unref?.()
         const error = new Error(`search timed out after ${limits.timeoutMs}ms`)
         Object.assign(error, { code: 'QUICK_SEARCH_TIMEOUT' })
         reject(error)
@@ -236,11 +337,6 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
       web.search({ query: parsed.query, maxResults: parsed.limit }, controller.signal),
     )
     search.catch(() => {})
-    // A route timeout only stops waiting. Until the provider actually settles,
-    // it still owns resources and must continue to count against the cap.
-    const releaseSlot = () => {
-      limits.gate.active -= 1
-    }
     search.then(releaseSlot, releaseSlot)
     const result = await Promise.race([search, timeout])
     // The view renders sources only; the provider's synthesized `content` is
@@ -265,9 +361,19 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
       },
     })
   } finally {
+    // The grace timer deliberately outlives this handler; it is the fallback
+    // that reclaims the slot from a provider which ignores the abort.
     if (timer !== undefined) clearTimeout(timer)
     if (typeof response?.off === 'function') response.off('close', onClose)
   }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number | undefined} a positive integer, if `value` is one.
+ */
+function readPositiveInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
 }
 
 /**
@@ -275,8 +381,11 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
  * the web service. Both are optional so the plugin still loads elsewhere.
  *
  * @param {any} ctx - host plugin context.
- * @param {{ timeoutMs?: number, maxConcurrent?: number }} [options] - safety
- *   limits; mainly overridden by tests.
+ * @param {{
+ *   timeoutMs?: number,
+ *   maxConcurrent?: number,
+ *   rateLimit?: { capacity?: number, windowMs?: number },
+ * }} [options] - safety limits; mainly overridden by tests.
  * @param {() => boolean} [isEnabled] - live master-switch getter.
  */
 export function installQuickSearchRoute(ctx, options = {}, isEnabled = () => true) {
@@ -291,7 +400,15 @@ export function installQuickSearchRoute(ctx, options = {}, isEnabled = () => tru
     options.maxConcurrent > 0
       ? options.maxConcurrent
       : QUICK_SEARCH_MAX_CONCURRENT
+  const rateLimit = options.rateLimit ?? {}
+  const rateCapacity = readPositiveInt(rateLimit.capacity) ?? QUICK_SEARCH_RATE_CAPACITY
+  const rateWindowMs =
+    typeof rateLimit.windowMs === 'number' && Number.isFinite(rateLimit.windowMs) && rateLimit.windowMs > 0
+      ? rateLimit.windowMs
+      : QUICK_SEARCH_RATE_WINDOW_MS
   const gate = { active: 0 }
+  // One bucket per installed route: every request to this host shares it.
+  const bucket = createTokenBucket(rateCapacity, rateWindowMs)
   ctx.inject(['web', 'webServer', 'connection'], (/** @type {any} */ scope) => {
     scope.effect(
       () =>
@@ -306,6 +423,7 @@ export function installQuickSearchRoute(ctx, options = {}, isEnabled = () => tru
               timeoutMs,
               maxConcurrent,
               gate,
+              bucket,
             }),
         }),
       'web-search-insights: quick search route',

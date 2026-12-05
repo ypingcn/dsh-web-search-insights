@@ -104,6 +104,28 @@ function exchange(body, overrides = {}) {
   return { request, response }
 }
 
+/** Install a fresh route backed by `search`, reusing the shared `route` slot. */
+function installWith(search, options = {}) {
+  installQuickSearchRoute(
+    {
+      inject(_services, factory) {
+        factory({
+          effect: (fn) => fn(),
+          connection,
+          web: { search },
+          webServer: {
+            register(definition) {
+              route = definition
+              return () => {}
+            },
+          },
+        })
+      },
+    },
+    options,
+  )
+}
+
 {
   const { request, response } = exchange({ query: 'hello', limit: 5 })
   await route.handler(request, response)
@@ -274,61 +296,139 @@ function exchange(body, overrides = {}) {
   assert.equal(first.response.status, 200)
 }
 
-// A timeout releases the HTTP caller, not the provider's concurrency slot: the
-// provider may ignore abort and continue consuming resources until it settles.
+// A timeout releases the HTTP caller at once; the provider keeps its slot until
+// it settles, and a provider that ignores abort loses the slot one more timeout
+// window later. Releasing twice is impossible, so the cap can never drift.
 {
-  let releaseProvider
-  let providerSettled
-  let providerSignal
+  let releaseFirst
+  const firstBlocked = new Promise((resolve) => {
+    releaseFirst = resolve
+  })
+  const pending = []
   let calls = 0
-  const blocked = new Promise((resolve) => {
-    releaseProvider = resolve
-  })
-  const settled = new Promise((resolve) => {
-    providerSettled = resolve
-  })
-  const ignoringAbort = {
-    inject(_services, factory) {
-      factory({
-        effect: (fn) => fn(),
-        connection,
-        web: {
-          search(_request, signal) {
-            calls += 1
-            providerSignal = signal
-            return blocked.then(() => {
-              providerSettled()
-              return { sources: [], truncated: false }
-            })
-          },
-        },
-        webServer: {
-          register(definition) {
-            route = definition
-            return () => {}
-          },
-        },
-      })
+  installWith(
+    () => {
+      calls += 1
+      if (calls === 1) {
+        return firstBlocked.then(() => ({ sources: [], truncated: false }))
+      }
+      return new Promise((resolve) => pending.push(resolve))
     },
-  }
-  installQuickSearchRoute(ignoringAbort, { maxConcurrent: 1, timeoutMs: 10 })
+    { maxConcurrent: 1, timeoutMs: 20 },
+  )
+
   const first = exchange({ query: 'one' })
   await route.handler(first.request, first.response)
   assert.equal(first.response.status, 504)
-  assert.equal(providerSignal.aborted, true)
+  assert.equal(calls, 1)
 
+  const early = exchange({ query: 'two' })
+  await route.handler(early.request, early.response)
+  assert.equal(early.response.status, 429, 'the provider still holds the slot during the grace window')
+
+  await new Promise((resolve) => setTimeout(resolve, 50))
   const second = exchange({ query: 'two' })
-  await route.handler(second.request, second.response)
-  assert.equal(second.response.status, 429, 'a timed-out provider still occupies the only slot')
-  assert.equal(calls, 1, 'the rejected request never reaches the provider')
-
-  releaseProvider()
-  await settled
-  await new Promise((resolve) => setImmediate(resolve))
+  const secondRun = route.handler(second.request, second.response)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(calls, 2, 'the grace release lets the next request reach the provider')
   const third = exchange({ query: 'three' })
   await route.handler(third.request, third.response)
-  assert.equal(third.response.status, 200)
-  assert.equal(calls, 2, 'settling the provider releases the slot')
+  assert.equal(third.response.status, 429, 'the grace release freed exactly one slot')
+
+  assert.equal(pending.length, 1)
+  pending.shift()({ sources: [], truncated: false })
+  await secondRun
+  assert.equal(second.response.status, 200)
+
+  // The provider that ignored abort finally settles: its late release is a no-op.
+  releaseFirst()
+  await new Promise((resolve) => setImmediate(resolve))
+  const fourth = exchange({ query: 'four' })
+  const fourthRun = route.handler(fourth.request, fourth.response)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const fifth = exchange({ query: 'five' })
+  await route.handler(fifth.request, fifth.response)
+  assert.equal(fifth.response.status, 429, 'a late settle does not free a second slot')
+  assert.equal(pending.length, 1)
+  pending.shift()({ sources: [], truncated: false })
+  await fourthRun
+  assert.equal(fourth.response.status, 200)
 }
+
+// The token bucket throttles bursts with 429 plus a retry-after header.
+{
+  let calls = 0
+  installWith(
+    async () => {
+      calls += 1
+      return { sources: [], truncated: false }
+    },
+    { rateLimit: { capacity: 2, windowMs: 60_000 } },
+  )
+  for (let index = 0; index < 2; index += 1) {
+    const allowed = exchange({ query: 'ok' })
+    await route.handler(allowed.request, allowed.response)
+    assert.equal(allowed.response.status, 200)
+  }
+  const limited = exchange({ query: 'blocked' })
+  await route.handler(limited.request, limited.response)
+  assert.equal(limited.response.status, 429)
+  assert.equal(JSON.parse(limited.response.payload).error.code, 'TOO_MANY_REQUESTS')
+  assert.match(JSON.parse(limited.response.payload).error.message, /per 60s/)
+  const retryAfter = Number(limited.response.headers['retry-after'])
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1, 'a throttled response advertises retry-after')
+  assert.equal(calls, 2, 'a throttled request never reaches the provider')
+}
+
+// Authentication runs before the rate limiter, so rejected requests spend no token.
+{
+  let calls = 0
+  installWith(
+    async () => {
+      calls += 1
+      return { sources: [], truncated: false }
+    },
+    { rateLimit: { capacity: 1, windowMs: 60_000 } },
+  )
+  rejection = 401
+  for (let index = 0; index < 5; index += 1) {
+    const denied = exchange({ query: 'denied' })
+    await route.handler(denied.request, denied.response)
+    assert.equal(denied.response.status, 401)
+  }
+  rejection = undefined
+  assert.equal(calls, 0)
+  const allowed = exchange({ query: 'allowed' })
+  await route.handler(allowed.request, allowed.response)
+  assert.equal(allowed.response.status, 200, 'unauthenticated requests spend no rate-limit token')
+  const limited = exchange({ query: 'limited' })
+  await route.handler(limited.request, limited.response)
+  assert.equal(limited.response.status, 429)
+  assert.equal(calls, 1)
+}
+
+// A rate-limited request must not occupy a concurrency slot.
+{
+  let calls = 0
+  installWith(
+    async () => {
+      calls += 1
+      return { sources: [], truncated: false }
+    },
+    { maxConcurrent: 1, rateLimit: { capacity: 1, windowMs: 100 } },
+  )
+  const first = exchange({ query: 'one' })
+  await route.handler(first.request, first.response)
+  assert.equal(first.response.status, 200)
+  const limited = exchange({ query: 'limited' })
+  await route.handler(limited.request, limited.response)
+  assert.equal(limited.response.status, 429)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const next = exchange({ query: 'next' })
+  await route.handler(next.request, next.response)
+  assert.equal(next.response.status, 200, 'a throttled request left the concurrency slot free')
+  assert.equal(calls, 2)
+}
+
 
 console.log('quick-search tests passed')
