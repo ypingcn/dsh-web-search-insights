@@ -203,6 +203,86 @@ test.after(() => {
   delete globalThis.IS_REACT_ACT_ENVIRONMENT
 })
 
+test('quick search keeps results attributed through edits, loading, failure and cancellation', async (context) => {
+  const requests = []
+  globalThis.fetch = (_url, options) => {
+    const pending = deferred()
+    requests.push({ options, ...pending })
+    return pending.promise
+  }
+  const renderer = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-attribution' }))
+  context.after(() => unmount(renderer))
+  const editQuery = async (value) => act(async () => {
+    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value } })
+  })
+  const submit = async () => act(async () => {
+    byClass(renderer, 'wsq-form', 'form').props.onSubmit({ preventDefault() {} })
+  })
+  const hasText = (text) => renderer.root.findAll(
+    (node) => node.type === 'p' && node.children.join('') === text,
+  ).length > 0
+  const assertOldResults = () => {
+    assert.equal(hasText(t('quick.resultQuery', { query: 'alpha' })), true, 'the retained results name their own query')
+    assert.equal(renderer.root.findAllByType('a').some((node) => node.props.href === 'https://alpha.test/'), true)
+  }
+
+  await editQuery('alpha')
+  await submit()
+  await act(async () => {
+    requests[0].resolve(response({ ok: true, value: { sources: [{ title: 'Alpha', url: 'https://alpha.test/' }] } }))
+  })
+  assertOldResults()
+  await editQuery('beta')
+  assertOldResults()
+  await submit()
+  assertOldResults()
+  assert.ok(JSON.stringify(renderer.toJSON()).includes(t('quick.searchingQuery', { query: 'beta' })))
+  await editQuery('gamma')
+  assertOldResults()
+  assert.ok(JSON.stringify(renderer.toJSON()).includes(t('quick.searchingQuery', { query: 'beta' })), 'loading names the submitted query, not the draft')
+  await act(async () => {
+    requests[1].resolve(response({ ok: false, error: { message: 'beta failed' } }))
+  })
+  assertOldResults()
+  assert.equal(byClass(renderer, 'wsq-input', 'input').props.value, 'gamma', 'failure cannot overwrite the newer draft')
+  assert.equal(hasText(t('quick.searchError', { query: 'beta', message: 'beta failed' })), true)
+
+  await submit()
+  await act(async () => {
+    byClass(renderer, 'wsq-cancel', 'button').props.onClick()
+  })
+  assert.equal(requests[2].options.signal.aborted, true)
+  assertOldResults()
+  await act(async () => {
+    requests[2].resolve(response({ ok: true, value: { sources: [{ title: 'Late', url: 'https://late.test/' }] } }))
+  })
+  assertOldResults()
+})
+
+test('quick search preserves a newer draft when results arrive and labels empty results', async (context) => {
+  const pending = deferred()
+  globalThis.fetch = () => pending.promise
+  const renderer = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-empty-attribution' }))
+  context.after(() => unmount(renderer))
+  const head = byClass(renderer, 'wsq-head', 'div')
+  assert.ok(head.findAllByType('p').some((node) => node.children.join('') === t('quick.scopeNote')), 'the non-recording note is always visible below the title')
+  await act(async () => {
+    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value: 'empty query' } })
+  })
+  await act(async () => {
+    byClass(renderer, 'wsq-form', 'form').props.onSubmit({ preventDefault() {} })
+  })
+  await act(async () => {
+    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value: 'new draft' } })
+  })
+  await act(async () => {
+    pending.resolve(response({ ok: true, value: { sources: [] } }))
+  })
+  assert.equal(byClass(renderer, 'wsq-input', 'input').props.value, 'new draft')
+  assert.ok(renderer.root.findAllByType('p').some((node) => node.children.join('') === t('quick.resultQuery', { query: 'empty query' })))
+  assert.ok(renderer.root.findAllByType('p').some((node) => node.children.join('') === t('quick.noResults')))
+})
+
 test('a stale log response cannot replace a newer filtered page', async (context) => {
   const requests = []
   globalThis.fetch = (_url, options) => {
