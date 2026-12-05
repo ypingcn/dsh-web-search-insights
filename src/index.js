@@ -233,9 +233,11 @@ export function apply(ctx, config) {
     }
   })
 
-  installQuickSearchRoute(ctx, {}, () => options.enabled)
+  // The view switch is enforced server-side: turning the quick-search view off
+  // makes the route answer 404 instead of relying on the browser half to hide it.
+  installQuickSearchRoute(ctx, {}, () => options.enabled && options.quickSearchView)
   installLogBrowserRoute(ctx, () => options.file, () => options.enabled)
-  installStatsRoute(ctx, () => options.file, () => options.enabled)
+  installStatsRoute(ctx, () => options.file, () => options.enabled, () => writer.stats())
 
   // The configuration page lives in the plugin manager. Suppress any future
   // auto-generated settings page for this entry so it never appears twice.
@@ -389,6 +391,8 @@ export function apply(ctx, config) {
       projectionHandle = undefined
       await previous.dispose()
     }
-    await Promise.all([...retired.map((item) => item.flush()), writer.flush()])
+    // The live writer is synced so the last lines survive a clean shutdown;
+    // retired writers have no active file of their own any more, a flush is enough.
+    await Promise.all([...retired.map((item) => item.flush()), writer.drain()])
   }
 }

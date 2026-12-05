@@ -6,10 +6,10 @@
  *   node test/unit.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, buildRecord, buildTurnSummary, Config, name } from '../src/index.js'
+import { apply, buildRecord, buildTurnSummary, Config, name, QUICK_SEARCH_PATH } from '../src/index.js'
 import { normalizeConfig, readConfigField, snapshotConfig } from '../src/config.js'
 import { JsonlWriter } from '../src/writer.js'
 
@@ -587,6 +587,250 @@ try {
     assert.equal('includeAnswer' in defaults, false)
   } else {
     console.log('note: @deepseek-ai/schemastery unavailable; Config schema assertions skipped')
+  }
+
+  // 14. Writer observability: counters, throttled warnings, rotation backoff,
+  // looping flush, and drain.
+  {
+    const statsFile = join(root, 'writer-stats.jsonl')
+    const statsWriter = new JsonlWriter(statsFile, logger)
+    assert.deepEqual(statsWriter.stats(), {
+      writes: 0,
+      failures: 0,
+      dropped: 0,
+      rotations: 0,
+      file: statsFile,
+    })
+    statsWriter.append({ index: 0 })
+    statsWriter.append({ index: 1 })
+    await statsWriter.flush()
+    assert.deepEqual(statsWriter.stats(), {
+      writes: 2,
+      failures: 0,
+      dropped: 0,
+      rotations: 0,
+      file: statsFile,
+    })
+
+    // Serialization failures are confirmed drops; warnings only fire on the
+    // first and every hundredth failure so a broken record cannot flood the log.
+    const serializeFile = join(root, 'writer-serialize.jsonl')
+    const serializeWarns = []
+    const serializeWriter = new JsonlWriter(serializeFile, { warn: (message) => serializeWarns.push(message) })
+    const circular = {}
+    circular.self = circular
+    for (let index = 0; index < 100; index += 1) serializeWriter.append(circular)
+    assert.deepEqual(serializeWriter.stats(), {
+      writes: 0,
+      failures: 100,
+      dropped: 100,
+      rotations: 0,
+      file: serializeFile,
+    })
+    assert.equal(
+      serializeWarns.filter((message) => message.includes('cannot serialize')).length,
+      2,
+      'serialization warnings fire on the first and hundredth failure only',
+    )
+
+    // appendFile failures are also confirmed drops, with the same throttling.
+    const appendDir = join(root, 'writer-append-failure')
+    await mkdir(appendDir, { recursive: true })
+    const appendWarns = []
+    const appendWriter = new JsonlWriter(appendDir, { warn: (message) => appendWarns.push(message) })
+    for (let index = 0; index < 3; index += 1) appendWriter.append({ index })
+    await appendWriter.flush()
+    assert.equal(appendWriter.stats().failures, 3)
+    assert.equal(appendWriter.stats().dropped, 3, 'failed appends count as dropped records')
+    assert.equal(appendWriter.stats().writes, 0)
+    assert.equal(appendWarns.length, 1, 'repeated append failures warn once')
+
+    // flush() keeps waiting for appends queued while it was already draining.
+    const flushFile = join(root, 'writer-flush-loop.jsonl')
+    const flushWriter = new JsonlWriter(flushFile, logger)
+    flushWriter.append({ index: 0 })
+    const flushing = flushWriter.flush()
+    flushWriter.append({ index: 1 })
+    await flushing
+    assert.equal(
+      (await readFile(flushFile, 'utf8')).trim().split('\n').length,
+      2,
+      'flush waits for appends queued after it started',
+    )
+
+    // drain() flushes and syncs; syncing a never-written log stays quiet.
+    const drainFile = join(root, 'writer-drain.jsonl')
+    const drainWarns = []
+    const drainWriter = new JsonlWriter(drainFile, { warn: (message) => drainWarns.push(message) })
+    await drainWriter.drain()
+    assert.equal(drainWarns.length, 0, 'draining a never-written log is quiet')
+    drainWriter.append({ index: 0 })
+    await drainWriter.drain()
+    assert.equal((await readRecords(drainFile)).length, 1)
+    assert.equal(drainWriter.stats().failures, 0)
+
+    // Rotation counters ride along with the existing rotation behavior.
+    assert.ok(rotationWriter.stats().rotations > 0, 'successful rotations are counted')
+    assert.equal(rotationWriter.stats().writes, 10)
+    assert.equal(rotationWriter.stats().dropped, 0)
+
+    // A failed rename is remembered: the writer keeps appending and retries
+    // only after a quarter of the cap of new bytes (or a minute), never on
+    // every append.
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const backoffDir = join(root, 'writer-rotation-backoff')
+      await mkdir(backoffDir, { recursive: true })
+      const backoffFile = join(backoffDir, 'web-search.jsonl')
+      const backoffWarns = []
+      const backoffWriter = new JsonlWriter(
+        backoffFile,
+        { warn: (message) => backoffWarns.push(message) },
+        { maxBytes: 100, maxFiles: 0, retentionDays: 0 },
+      )
+      backoffWriter.append({ index: 0, pad: 'x'.repeat(80) })
+      await backoffWriter.flush()
+      assert.ok((await stat(backoffFile)).size > 100, 'the first record already exceeds the cap')
+      await chmod(backoffDir, 0o500)
+      // The file itself must be read-only too: appending to an existing file
+      // only needs file write permission, not directory write permission.
+      await chmod(backoffFile, 0o400)
+      try {
+        for (let index = 1; index <= 4; index += 1) {
+          backoffWriter.append({ index, pad: 'x'.repeat(80) })
+        }
+        await backoffWriter.flush()
+        assert.equal(backoffWriter.stats().rotations, 0)
+        assert.equal(backoffWriter.stats().dropped, 4, 'unwritable appends are dropped records')
+        assert.equal(
+          backoffWarns.filter((message) => message.includes('cannot rotate')).length,
+          1,
+          'a failed rotation warns once instead of on every append',
+        )
+      } finally {
+        await chmod(backoffDir, 0o700)
+        await chmod(backoffFile, 0o600)
+      }
+      // Below a quarter of the cap the retry stays parked; enough growth revives it.
+      backoffWriter.append({ index: 5, pad: 'y'.repeat(80) })
+      await backoffWriter.flush()
+      assert.equal(backoffWriter.stats().rotations, 0, 'small growth does not retry the rotation')
+      backoffWriter.append({ index: 6, pad: 'z'.repeat(80) })
+      await backoffWriter.flush()
+      assert.equal(backoffWriter.stats().rotations, 1, 'a quarter cap of growth retries the rotation')
+      assert.equal(
+        backoffWarns.filter((message) => message.includes('cannot rotate')).length,
+        1,
+        'a successful retry adds no rotation warning',
+      )
+
+      // Wall-clock time alone also revives a parked retry.
+      const timedDir = join(root, 'writer-rotation-time')
+      await mkdir(timedDir, { recursive: true })
+      const timedFile = join(timedDir, 'web-search.jsonl')
+      const timedWriter = new JsonlWriter(timedFile, { warn: () => {} }, {
+        maxBytes: 100,
+        maxFiles: 0,
+        retentionDays: 0,
+      })
+      timedWriter.append({ index: 0, pad: 'x'.repeat(80) })
+      await timedWriter.flush()
+      await chmod(timedDir, 0o500)
+      await chmod(timedFile, 0o400)
+      try {
+        timedWriter.append({ index: 1, pad: 'x'.repeat(80) })
+        await timedWriter.flush()
+      } finally {
+        await chmod(timedDir, 0o700)
+        await chmod(timedFile, 0o600)
+      }
+      assert.equal(timedWriter.stats().rotations, 0)
+      const realNow = Date.now
+      try {
+        Date.now = () => realNow() + 61_000
+        timedWriter.append({ index: 2, pad: 'x'.repeat(80) })
+        await timedWriter.flush()
+      } finally {
+        Date.now = realNow
+      }
+      assert.equal(timedWriter.stats().rotations, 1, 'a minute alone retries the rotation')
+    }
+  }
+
+  // 15. The quick-search switch is enforced server-side by the plugin entry.
+  {
+    let route
+    const quickHandlers = new Map()
+    const quickCtx = {
+      logger: { info() {}, warn() {}, error() {} },
+      fiber: {},
+      on(event, handler) {
+        quickHandlers.set(event, handler)
+        return () => quickHandlers.delete(event)
+      },
+      inject(services, factory) {
+        if (services.includes('webServer')) {
+          factory({
+            effect: (fn) => fn(),
+            web: {
+              async search() {
+                return { sources: [], truncated: false }
+              },
+            },
+            webServer: {
+              register(definition) {
+                if (definition.path === QUICK_SEARCH_PATH) route = definition
+                return () => {}
+              },
+            },
+            connection: { requestRejection: () => undefined },
+          })
+          return { dispose() {} }
+        }
+        if (services.includes('settings')) {
+          factory({ effect: (fn) => fn(), settings: { configure: () => () => {} } })
+        }
+        return { dispose() {} }
+      },
+    }
+    let quickViewEnabled = false
+    const quickConfig = {
+      file: { get: () => join(root, 'quick-gate.jsonl') },
+      enabled: { get: () => true },
+      quickSearchView: { get: () => quickViewEnabled },
+    }
+    const disposeQuick = apply(quickCtx, quickConfig)
+    assert.ok(route, 'the plugin entry installs the quick-search route')
+    const invokeQuick = async () => {
+      const request = {
+        method: 'POST',
+        headers: {},
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from(JSON.stringify({ query: 'hello' }))
+        },
+      }
+      const response = {
+        status: undefined,
+        headers: undefined,
+        payload: '',
+        writeHead(status, headers) {
+          this.status = status
+          this.headers = headers
+        },
+        end(payload = '') {
+          this.payload = payload
+        },
+      }
+      await route.handler(request, response)
+      return response
+    }
+    let quickResponse = await invokeQuick()
+    assert.equal(quickResponse.status, 404, 'a disabled quick-search view answers 404 server-side')
+    assert.equal(JSON.parse(quickResponse.payload).error.code, 'NOT_FOUND')
+    quickViewEnabled = true
+    quickHandlers.get('loader/volatile-update')()
+    quickResponse = await invokeQuick()
+    assert.equal(quickResponse.status, 200, 're-enabling the view reopens the route')
+    await disposeQuick()
   }
 
   console.log(`dsh-web-search-insights (${name}): unit tests passed`)
