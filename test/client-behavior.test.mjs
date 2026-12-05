@@ -385,6 +385,66 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
   assert.match(rendered, /ftp:\/\/files\.test\/a/)
 })
 
+test('expanded log details align metadata, preserve long queries and reveal every source', async (context) => {
+  const sources = Array.from({ length: 23 }, (_, i) => ({ title: `Source ${i + 1}`, url: `https://source${i + 1}.test/long/path` }))
+  const records = [
+    { callId: 'detail-search', tool: 'web_search', ok: true, ts: '2026-01-01T00:00:00Z', queries: ['a long query '.repeat(30)], executeMs: 0, queueMs: 12, turn: 4, sources },
+    { callId: 'detail-fetch', tool: 'web_fetch', ok: false, ts: '2026-01-01T00:00:01Z', url: 'https://request.test/', finalUrl: 'https://final.test/', statusCode: 404, error: { code: 'HTTP_ERROR', message: 'Page not found' } },
+  ]
+  globalThis.fetch = async () => logResponse(records)
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => { byClass(renderer, 'wsl-log-toggle', 'button').props.onClick() })
+  const buttons = renderer.root.findAll((node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle')
+  await act(async () => { buttons[0].props.onClick() })
+  const searchDetail = byClass(renderer, 'wsl-log-detail', 'div')
+  const searchDetailId = searchDetail.props.id
+  assert.equal(buttons[0].props['aria-controls'], searchDetailId)
+  assert.ok(searchDetail.findAllByType('dl').length > 0, 'metadata has label/value semantics')
+  assert.ok(JSON.stringify(searchDetail.toJSON?.() ?? renderer.toJSON()).includes('0 ms'), 'zero execution time is meaningful')
+  assert.equal(searchDetail.findAllByType('a').length, 23, 'sources beyond the old 20-item cutoff remain reachable')
+  assert.equal(searchDetail.findAllByType('details').length, 0, 'all sources are displayed without a disclosure')
+  assert.equal(searchDetail.findAllByType('summary').length, 0)
+  assert.equal(searchDetail.findAllByType('ol').length, 1, 'all sources share one continuous list')
+  assert.ok(searchDetail.findAllByType('li').some((node) => node.children.includes(records[0].queries[0])), 'full query is preserved')
+  await act(async () => { buttons[1].props.onClick() })
+  const fetchDetail = byClass(renderer, 'wsl-log-detail', 'div')
+  const text = JSON.stringify(renderer.toJSON())
+  assert.match(text, /HTTP_ERROR/)
+  assert.match(text, /404/)
+  assert.equal(fetchDetail.findAllByType('a').length, 2, 'request and redirect URLs remain separate')
+  assert.equal(buttons[1].props['aria-controls'], fetchDetail.props.id)
+  assert.notEqual(searchDetailId, fetchDetail.props.id)
+})
+
+test('statistics log details do not offer unavailable session or turn navigation', async (context) => {
+  globalThis.fetch = async (url) => String(url).includes('/stats')
+    ? response({ ok: true, value: { totals: { calls: 1 } } })
+    : logResponse([
+        { callId: 'with-turn', tool: 'web_fetch', sessionId: 's1', turn: 2, url: 'https://example.test/', ok: true },
+        { callId: 'session-only', tool: 'web_fetch', sessionId: 's2', url: 'https://example.test/', ok: true },
+      ])
+  const renderer = await mount(React.createElement(statsSlot.component, { t, openTurnPanel() {} }))
+  context.after(() => unmount(renderer))
+  await act(async () => {
+    renderer.root.find((node) => node.type === 'button' && node.props.role === 'tab' && node.children.join('') === t('stats.tabLogs')).props.onClick()
+  })
+  for (const button of renderer.root.findAll((node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle')) {
+    await act(async () => { button.props.onClick() })
+    const detail = byClass(renderer, 'wsl-log-detail', 'div')
+    assert.equal(detail.findAllByType('button').length, 0, 'read-only detail has no broken navigation actions')
+  }
+})
+
+test('sparse legacy fetch details preserve the HTTP status without an outcome flag', async (context) => {
+  globalThis.fetch = async () => logResponse([{ callId: 'legacy-http', tool: 'web_fetch', url: 'https://legacy.test/', statusCode: 206 }])
+  const renderer = await mount(configElement())
+  context.after(() => unmount(renderer))
+  await act(async () => { byClass(renderer, 'wsl-log-toggle', 'button').props.onClick() })
+  await act(async () => { byClass(renderer, 'wsl-log-row-toggle', 'button').props.onClick() })
+  assert.match(JSON.stringify(renderer.toJSON()), /HTTP 206/)
+})
+
 test('filters travel as one normalized query', async (context) => {
   const requests = []
   globalThis.fetch = async (url) => {
