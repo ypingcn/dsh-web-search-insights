@@ -1464,6 +1464,30 @@ assert.equal(detailsDialog.props.closedby, 'any')
 assert.ok(detailsDialog.props['aria-labelledby'])
 assert.equal(elementsOfType(detailsDialog, 'button')[0].props.autoFocus, true)
 
+// Search covers the entire session before paging and hides non-matching turns.
+stateOverrides.set('', 'q1')
+const matchingPanel = pane.component({
+  useProjection: () => manyTurns,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+stateOverrides.clear()
+const matchingText = JSON.stringify(matchingPanel)
+assert.match(matchingText, /"data-turn":1[,}]/, 'a match older than the first page stays discoverable')
+assert.equal((matchingText.match(/"className":"wsl-card"/g) ?? []).length, 11, 'only matching turns render')
+assert.match(matchingText, /wsl-search-feedback/, 'matching totals are visible, not just announced')
+assert.doesNotMatch(matchingText, /加载更多/, 'pagination counts matching turns only')
+
+stateOverrides.set('', 'no-source-can-match-this')
+const unmatchedPanel = pane.component({
+  useProjection: () => manyTurns,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+stateOverrides.clear()
+assert.equal((JSON.stringify(unmatchedPanel).match(/"className":"wsl-card"/g) ?? []).length, 0)
+assert.match(JSON.stringify(unmatchedPanel), /没有匹配的来源/)
+
 // The quick-search view follows the `quickSearchView` switch.
 {
   const offRegistrations = []
