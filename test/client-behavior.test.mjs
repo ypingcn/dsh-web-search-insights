@@ -728,3 +728,55 @@ test('the search button commits a pending edit immediately', async (context) => 
     '插件',
   )
 })
+test('a manual refresh is one-shot and never sticks to later requests', async (context) => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return response({ ok: true, value: {} })
+  }
+  const renderer = await mount(React.createElement(statsSlot.component, { t }))
+  context.after(() => unmount(renderer))
+  await act(async () => {})
+
+  const statsQueries = () =>
+    requests.filter((url) => url.includes('/stats')).map((url) => new URL(url, 'http://local.test'))
+  assert.equal(statsQueries().length, 1)
+  assert.equal(
+    statsQueries()[0].searchParams.get('refresh'),
+    null,
+    'the first load reads through the host cache',
+  )
+
+  const refresh = renderer.root.find(
+    (node) =>
+      node.type === 'button' &&
+      node.props.className === 'wss-refresh' &&
+      node.children.join('') === t('stats.refresh'),
+  )
+  await act(async () => {
+    refresh.props.onClick()
+  })
+  assert.equal(
+    statsQueries().at(-1).searchParams.get('refresh'),
+    '1',
+    'the refresh button bypasses the host cache',
+  )
+
+  const range = renderer.root.find(
+    (node) =>
+      node.type === 'button' &&
+      node.props.className === 'wss-seg-btn' &&
+      node.children.join('') === t('stats.range', { count: 7 }),
+  )
+  await act(async () => {
+    range.props.onClick()
+  })
+  const afterRange = statsQueries().at(-1)
+  assert.equal(afterRange.searchParams.get('days'), '7')
+  assert.equal(
+    afterRange.searchParams.get('refresh'),
+    null,
+    'a later range change must not inherit the one-shot refresh',
+  )
+})
+
