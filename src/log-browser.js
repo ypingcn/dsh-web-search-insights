@@ -4,15 +4,16 @@
  * export.
  *
  * The route uses the host connection service for authentication because the
- * log may contain search keywords. Page reads make two streaming passes: one
- * counts matches, the other retains only the requested newest-first page.
+ * log may contain search keywords. Page reads keep a per-file byte-offset
+ * match index that extends incrementally as a log grows: only newly appended
+ * bytes are parsed, and a page seeks straight to the matching lines it needs.
  * Exports stream every match in chronological order so a large log never has
  * to fit in memory.
  *
  * @module dsh-web-search-insights/log-browser
  */
 import { createReadStream } from 'node:fs'
-import { open, readFile, stat } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { getErrorCode, getRouteRejection } from './quick-search.js'
 import { dayFormatter, listLogFiles, resolveTimeZone } from './stats.js'
@@ -25,6 +26,9 @@ export const LOG_BROWSER_PATH = '/api/dsh-web-search-insights/logs'
 const DEFAULT_LIMIT = 50
 /** Hard cap on records returned in one response. */
 const MAX_LIMIT = 500
+
+/** Bytes read per forward chunk while building or extending a match index. */
+const INDEX_CHUNK_BYTES = 256 * 1024
 
 /** Bytes read per backward chunk when tailing the newest page. */
 const TAIL_CHUNK_BYTES = 64 * 1024
@@ -49,20 +53,55 @@ const INDEX_MAX_BYTES = 16 * 1024 * 1024
 const totalCache = new Map()
 
 /**
- * Byte offsets of matching records, one flat triple per match. A compact
- * index makes every page a small read instead of a full log scan.
+ * Stat snapshot of one log path; `exists` is false when the path vanished
+ * between listing and stat.
+ * @typedef {object} FileInfo
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {number} ino
+ * @property {number} size
+ * @property {number} mtimeMs
+ */
+
+/**
+ * Byte-offset match index for one file and one normalized filter.
+ *
+ * `starts`/`lengths` locate matching lines in file order. `size` is the byte
+ * range already covered and `resume` is where a later extension must resume:
+ * it equals `size` when the file ended on a line boundary, or the start of a
+ * trailing unterminated line whose record may still grow. `at` is when the
+ * index last changed, `usedAt` when it was last served, and `bytes` its
+ * estimated cache footprint.
+ *
+ * @typedef {object} FileIndex
+ * @property {string} path
+ * @property {number} ino
+ * @property {number} size
+ * @property {number} resume
+ * @property {number} mtimeMs
+ * @property {number} at
+ * @property {number} usedAt
+ * @property {number[]} starts
+ * @property {number[]} lengths
+ * @property {number} bytes
+ */
+
+/**
+ * Per-file match indexes for one request, in log order (oldest file first).
  * @typedef {object} LogIndex
  * @property {number} at
  * @property {number} bytes
  * @property {string[]} files
- * @property {number[]} fileIndexes
- * @property {number[]} starts
- * @property {number[]} lengths
+ * @property {FileIndex[]} parts
  */
 
-/** Match indexes keyed by filters and file signature. */
-/** @type {Map<string, LogIndex>} */
+/** Match indexes keyed by filter and file path. */
+/** @type {Map<string, FileIndex>} */
 const indexCache = new Map()
+
+/** In-flight index builds keyed by filter, path, and inode. */
+/** @type {Map<string, Promise<FileIndex | undefined>>} */
+const indexInflight = new Map()
 
 /** Estimated bytes retained by the match-index cache. */
 let indexCacheBytes = 0
@@ -267,22 +306,29 @@ function filterKey(filter) {
 }
 
 /**
- * Signature of the current file set, used to validate the total-count cache.
+ * Stat every log path once. The joined signature validates the total-count
+ * cache, while each file's inode/size/mtime drives incremental index reuse.
+ *
  * @param {string[]} files
- * @returns {Promise<string>}
+ * @returns {Promise<{ signature: string, infos: FileInfo[] }>}
  */
-async function fileSignature(files) {
+async function statLogFiles(files) {
+  /** @type {FileInfo[]} */
+  const infos = []
   /** @type {string[]} */
   const parts = [String(files.length)]
   for (const file of files) {
     try {
       const info = await stat(file)
-      parts.push(file + ':' + info.size + ':' + info.mtimeMs + ':' + (info.ino ?? 0))
+      const ino = info.ino ?? 0
+      infos.push({ path: file, exists: true, ino, size: info.size, mtimeMs: info.mtimeMs })
+      parts.push(file + ':' + info.size + ':' + info.mtimeMs + ':' + ino)
     } catch {
+      infos.push({ path: file, exists: false, ino: 0, size: 0, mtimeMs: 0 })
       parts.push(file + ':missing')
     }
   }
-  return parts.join('|')
+  return { signature: parts.join('|'), infos }
 }
 
 /**
@@ -393,85 +439,272 @@ async function readNewestPage(files, filter, limit) {
 }
 
 /**
- * Build a byte-offset index for one filter and file signature.
- * Each file is read once; later pages seek directly to the matching lines.
+ * Scan one byte range and append the matching line offsets.
  *
- * @param {string[]} files
+ * Lines are split on raw newline bytes before any UTF-8 decode, so a character
+ * split across two reads is never decoded in isolation. A trailing
+ * unterminated line is indexed too (the previous whole-file scan included it)
+ * and reported through `resume`, which lets the next extension reparse it from
+ * its first byte once it may have grown.
+ *
+ * @param {string} path
+ * @param {number} from - first byte not yet indexed.
+ * @param {number} to - exclusive end of the range to cover.
  * @param {ReturnType<typeof buildFilter>} filter
- * @returns {Promise<LogIndex>}
+ * @param {number[]} starts - match offsets, appended in ascending order.
+ * @param {number[]} lengths - match byte lengths, parallel to `starts`.
+ * @returns {Promise<{ resume: number, covered: number, ok: boolean }>}
  */
-async function buildLogIndex(files, filter) {
-  /** @type {number[]} */
-  const fileIndexes = []
-  /** @type {number[]} */
-  const starts = []
-  /** @type {number[]} */
-  const lengths = []
-  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
-    let buffer
-    try {
-      buffer = await readFile(files[fileIndex])
-    } catch {
-      continue
-    }
-    let start = 0
-    while (start < buffer.length) {
-      let end = buffer.indexOf(0x0a, start)
-      if (end === -1) end = buffer.length
-      if (end > start) {
-        const record = parseRecord(buffer.subarray(start, end).toString('utf8'))
+async function scanIndexRange(path, from, to, filter, starts, lengths) {
+  if (to <= from) return { resume: from, covered: from, ok: true }
+  let handle
+  try {
+    handle = await open(path, 'r')
+  } catch {
+    return { resume: from, covered: from, ok: false }
+  }
+  try {
+    let position = from
+    /** @type {Buffer} */
+    let carry = Buffer.alloc(0)
+    let carryStart = from
+    while (position < to) {
+      // A fresh buffer per read keeps `carry` valid: the next read fills a
+      // different allocation instead of overwriting the retained bytes.
+      const buffer = Buffer.allocUnsafe(Math.min(INDEX_CHUNK_BYTES, to - position))
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+      if (bytesRead === 0) break
+      const chunk = buffer.subarray(0, bytesRead)
+      const dataStart = position - carry.length
+      const data = carry.length === 0 ? chunk : Buffer.concat([carry, chunk])
+      let cursor = 0
+      for (;;) {
+        const newline = data.indexOf(0x0a, cursor)
+        if (newline === -1) break
+        const record = parseRecord(data.subarray(cursor, newline).toString('utf8'))
         if (record !== undefined && recordMatches(record, filter)) {
-          fileIndexes.push(fileIndex)
-          starts.push(start)
-          lengths.push(end - start)
+          starts.push(dataStart + cursor)
+          lengths.push(newline - cursor)
         }
+        cursor = newline + 1
       }
-      start = end + 1
+      position += bytesRead
+      carryStart = dataStart + cursor
+      carry = data.subarray(cursor)
+    }
+    if (carry.length > 0) {
+      const record = parseRecord(carry.toString('utf8'))
+      if (record !== undefined && recordMatches(record, filter)) {
+        starts.push(carryStart)
+        lengths.push(carry.length)
+      }
+      return { resume: carryStart, covered: position, ok: true }
+    }
+    return { resume: position, covered: position, ok: true }
+  } catch {
+    return { resume: from, covered: from, ok: false }
+  } finally {
+    try {
+      await handle.close()
+    } catch {
+      /* an index stays usable even when the handle is already gone */
     }
   }
+}
+
+/**
+ * Whether a cached file index can serve the current stat snapshot.
+ *
+ * A cache entry is reused only while it is inside its TTL, belongs to the same
+ * inode, and has not covered more bytes than the file now holds. A same-size
+ * rewrite keeps the length, so a changed mtime forces a rebuild; a file that
+ * shrank or changed inode is rebuilt from byte zero.
+ *
+ * @param {FileIndex} cached
+ * @param {FileInfo} info
+ * @param {number} now
+ * @returns {'hit' | 'extend' | 'rebuild'}
+ */
+function reuseMode(cached, info, now) {
+  if (now - cached.at >= INDEX_CACHE_TTL_MS) return 'rebuild'
+  if (cached.ino !== info.ino) return 'rebuild'
+  if (info.size < cached.size) return 'rebuild'
+  if (info.size === cached.size) {
+    return cached.mtimeMs === info.mtimeMs ? 'hit' : 'rebuild'
+  }
+  return 'extend'
+}
+
+/**
+ * Extend a cached file index with bytes appended since it was built, or build
+ * it from scratch when reuse is unsafe.
+ *
+ * The previous entry is never mutated: a concurrent request may still be
+ * serving pages from it, so only cache replacement publishes a new index.
+ *
+ * @param {FileInfo} info
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @param {FileIndex | undefined} previous - reusable entry, when allowed.
+ * @returns {Promise<FileIndex | undefined>} undefined when the file cannot be read.
+ */
+async function buildFileIndex(info, filter, previous) {
+  /** @type {number[]} */
+  let starts
+  /** @type {number[]} */
+  let lengths
+  let resume
+  if (previous === undefined) {
+    starts = []
+    lengths = []
+    resume = 0
+  } else {
+    // The cached trailing unterminated line may have grown into a longer one;
+    // drop its match and reparse from its first byte.
+    let keep = previous.starts.length
+    while (keep > 0 && previous.starts[keep - 1] >= previous.resume) keep -= 1
+    starts = previous.starts.slice(0, keep)
+    lengths = previous.lengths.slice(0, keep)
+    resume = previous.resume
+  }
+  const scanned = await scanIndexRange(info.path, resume, info.size, filter, starts, lengths)
+  if (!scanned.ok) return undefined
+  const at = Date.now()
   return {
-    at: Date.now(),
-    bytes: 1024 + files.length * 512 + fileIndexes.length * 24,
-    files: [...files],
-    fileIndexes,
+    path: info.path,
+    ino: info.ino,
+    size: scanned.covered,
+    resume: scanned.resume,
+    mtimeMs: info.mtimeMs,
+    at,
+    usedAt: at,
     starts,
     lengths,
-  }
-}
-
-/** Remember an index and evict the oldest entry. @param {string} key @param {LogIndex} index */
-function rememberIndex(key, index) {
-  const previous = indexCache.get(key)
-  if (previous !== undefined) indexCacheBytes -= previous.bytes
-  indexCache.set(key, index)
-  indexCacheBytes += index.bytes
-  while (indexCache.size > INDEX_CACHE_MAX_ENTRIES || indexCacheBytes > INDEX_MAX_BYTES) {
-    const oldest = indexCache.keys().next().value
-    if (oldest === undefined) break
-    const entry = indexCache.get(oldest)
-    if (entry !== undefined) indexCacheBytes -= entry.bytes
-    indexCache.delete(oldest)
+    bytes: 0,
   }
 }
 
 /**
- * Return a fresh match index or build one.
+ * Estimated retained bytes for one file index: the entry, the path, and two
+ * number arrays. Sixteen bytes per match is close enough for a cache budget.
+ *
+ * @param {FileIndex} entry
+ * @returns {number}
+ */
+function estimateFileIndexBytes(entry) {
+  return 512 + entry.path.length * 2 + entry.starts.length * 16
+}
+
+/**
+ * Remember one file index and evict the least recently used entry when either
+ * budget is exceeded. The entry being stored is never evicted immediately.
+ *
  * @param {string} key
- * @param {string[]} files
+ * @param {FileIndex} entry
+ * @returns {void}
+ */
+function rememberFileIndex(key, entry) {
+  entry.bytes = estimateFileIndexBytes(entry)
+  const previous = indexCache.get(key)
+  if (previous !== undefined) indexCacheBytes -= previous.bytes
+  indexCache.set(key, entry)
+  indexCacheBytes += entry.bytes
+  while (indexCache.size > INDEX_CACHE_MAX_ENTRIES || indexCacheBytes > INDEX_MAX_BYTES) {
+    /** @type {string | undefined} */
+    let oldestKey
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const [candidate, candidateEntry] of indexCache) {
+      if (candidate === key) continue
+      if (candidateEntry.usedAt < oldestAt) {
+        oldestAt = candidateEntry.usedAt
+        oldestKey = candidate
+      }
+    }
+    if (oldestKey === undefined) break
+    const evicted = indexCache.get(oldestKey)
+    if (evicted !== undefined) indexCacheBytes -= evicted.bytes
+    indexCache.delete(oldestKey)
+  }
+  if (indexCacheBytes < 0) indexCacheBytes = 0
+}
+
+/**
+ * Return a file index covering the current stat snapshot, extending or
+ * rebuilding it as needed. Concurrent requests for the same filter, path, and
+ * inode share one build.
+ *
+ * @param {string} key - cache key of filter and path.
+ * @param {FileInfo} info
+ * @param {ReturnType<typeof buildFilter>} filter
+ * @returns {Promise<FileIndex | undefined>}
+ */
+async function getFileIndex(key, info, filter) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const cached = indexCache.get(key)
+    const mode = cached === undefined ? 'rebuild' : reuseMode(cached, info, Date.now())
+    if (cached !== undefined && mode === 'hit') {
+      cached.usedAt = Date.now()
+      return cached
+    }
+    const flightKey = key + '\u0000' + info.ino
+    const running = indexInflight.get(flightKey)
+    if (running !== undefined) {
+      const shared = await running
+      if (shared !== undefined && shared.ino === info.ino && shared.size >= info.size) {
+        shared.usedAt = Date.now()
+        return shared
+      }
+      // A shared build only covered an older snapshot; extend it once more.
+      continue
+    }
+    const previous = cached !== undefined && mode === 'extend' ? cached : undefined
+    const pending = (async () => {
+      try {
+        const entry = await buildFileIndex(info, filter, previous)
+        if (entry !== undefined) rememberFileIndex(key, entry)
+        return entry
+      } catch {
+        return undefined
+      }
+    })()
+    indexInflight.set(flightKey, pending)
+    try {
+      return await pending
+    } finally {
+      if (indexInflight.get(flightKey) === pending) indexInflight.delete(flightKey)
+    }
+  }
+  const latest = indexCache.get(key)
+  if (latest === undefined) return undefined
+  latest.usedAt = Date.now()
+  return latest
+}
+
+/**
+ * Collect the per-file match indexes for one filter, in log order.
+ *
+ * @param {string} key - filter key.
+ * @param {FileInfo[]} infos
  * @param {ReturnType<typeof buildFilter>} filter
  * @returns {Promise<LogIndex>}
  */
-async function getLogIndex(key, files, filter) {
-  const cached = indexCache.get(key)
-  if (cached !== undefined && Date.now() - cached.at < INDEX_CACHE_TTL_MS) return cached
-  const index = await buildLogIndex(files, filter)
-  rememberIndex(key, index)
-  return index
+async function getLogIndex(key, infos, filter) {
+  /** @type {FileIndex[]} */
+  const parts = []
+  let bytes = 0
+  for (const info of infos) {
+    if (!info.exists) continue
+    const entry = await getFileIndex(key + '\u0000' + info.path, info, filter)
+    if (entry === undefined) continue
+    parts.push(entry)
+    bytes += entry.bytes
+  }
+  return { at: Date.now(), bytes, files: parts.map((part) => part.path), parts }
 }
 
 /**
- * Read one newest-first page from the index. Only the files touched by this
- * page are read, and each is read once.
+ * Read one newest-first page from the per-file indexes. `total` is the summed
+ * match count; the page walks files newest-first and opens only the files it
+ * touches, each once.
  *
  * @param {LogIndex} index
  * @param {number} offset
@@ -479,44 +712,52 @@ async function getLogIndex(key, files, filter) {
  * @returns {Promise<{ records: any[], total: number }>}
  */
 async function readIndexPage(index, offset, limit) {
-  const total = index.starts.length
-  const end = Math.max(0, total - offset)
-  const start = Math.max(0, end - limit)
+  let total = 0
+  for (const part of index.parts) total += part.starts.length
   /** @type {Array<Record<string, any>>} */
   const records = []
-  /** @type {Map<number, import('node:fs/promises').FileHandle>} */
-  const handles = new Map()
-  try {
-    for (let position = end - 1; position >= start; position -= 1) {
-      const fileIndex = index.fileIndexes[position]
-      let handle = handles.get(fileIndex)
-      if (handle === undefined) {
-        try {
-          handle = await open(index.files[fileIndex], 'r')
-        } catch {
-          continue
-        }
-        handles.set(fileIndex, handle)
-      }
-      const length = index.lengths[position]
-      const buffer = Buffer.allocUnsafe(length)
-      let read = 0
-      while (read < length) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          read,
-          length - read,
-          index.starts[position] + read,
-        )
-        if (bytesRead === 0) break
-        read += bytesRead
-      }
-      if (read !== length) continue
-      const record = parseRecord(buffer.subarray(0, read).toString('utf8'))
-      if (record !== undefined) records.push(record)
+  if (limit <= 0 || offset >= total) return { records, total }
+  let skip = offset
+  let take = Math.min(limit, total - offset)
+  for (let fileIndex = index.parts.length - 1; fileIndex >= 0 && take > 0; fileIndex -= 1) {
+    const part = index.parts[fileIndex]
+    const count = part.starts.length
+    if (skip >= count) {
+      skip -= count
+      continue
     }
-  } finally {
-    for (const handle of handles.values()) {
+    const end = count - skip
+    const start = Math.max(0, end - take)
+    skip = 0
+    let handle
+    try {
+      handle = await open(part.path, 'r')
+    } catch {
+      continue
+    }
+    try {
+      for (let position = end - 1; position >= start; position -= 1) {
+        const length = part.lengths[position]
+        const buffer = Buffer.allocUnsafe(length)
+        let read = 0
+        while (read < length) {
+          const { bytesRead } = await handle.read(
+            buffer,
+            read,
+            length - read,
+            part.starts[position] + read,
+          )
+          if (bytesRead === 0) break
+          read += bytesRead
+        }
+        if (read !== length) continue
+        const record = parseRecord(buffer.subarray(0, read).toString('utf8'))
+        if (record === undefined) continue
+        records.push(record)
+        take -= 1
+        if (take <= 0) break
+      }
+    } finally {
       try {
         await handle.close()
       } catch {
@@ -544,9 +785,11 @@ function rememberTotal(key, total) {
 /**
  * Read one newest-first page.
  *
- * The first request for a file signature does one forward pass. When that
- * count is still cached, page one is served by tailing the newest files
- * instead of reading the whole history again.
+ * Every request stats the file set once. A cached index is then extended from
+ * the byte offset it already covers, so an append costs one read of the new
+ * bytes instead of a full log pass. When the total count for this exact
+ * signature is still cached, page one is served by tailing the newest files
+ * without touching the index at all.
  *
  * @param {string} file - absolute active JSONL path.
  * @param {ReturnType<typeof buildFilter>} filter - normalized filters.
@@ -556,7 +799,7 @@ function rememberTotal(key, total) {
  */
 async function readLogPage(file, filter, offset, limit) {
   const files = await listLogFiles(file)
-  const signature = await fileSignature(files)
+  const { signature, infos } = await statLogFiles(files)
   const key = filterKey(filter) + '|' + signature
   const cached = totalCache.get(key)
   const fresh = cached !== undefined && Date.now() - cached.at < TOTAL_CACHE_TTL_MS
@@ -567,11 +810,11 @@ async function readLogPage(file, filter, offset, limit) {
       return { records, total: cached.total }
     } catch {
       // A rotation between the signature check and the tail read falls back
-      // to the forward pass below.
+      // to the indexed page below.
     }
   }
 
-  const index = await getLogIndex(key, files, filter)
+  const index = await getLogIndex(filterKey(filter), infos, filter)
   const result = await readIndexPage(index, offset, limit)
   rememberTotal(key, result.total)
   return result

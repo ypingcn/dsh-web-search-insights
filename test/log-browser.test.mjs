@@ -5,7 +5,7 @@
  *   node test/log-browser.test.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdir, writeFile, rm, utimes } from 'node:fs/promises'
+import { mkdir, rename, writeFile, rm, utimes } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { installLogBrowserRoute, LOG_BROWSER_PATH } from '../src/log-browser.js'
@@ -332,6 +332,136 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   const appended = await get({ limit: 10 })
   assert.equal(appended.payload.value.total, 501, 'an append invalidates the cached total')
   assert.equal(appended.payload.value.records[0].callId, 'tail-new')
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
+// An append after the index was built is folded into the cached index: page
+// one shows the new record, the total grows by one, and the earlier page keeps
+// resolving through the offsets that were already indexed.
+{
+  const appendFile = join(tmpDir, 'append.jsonl')
+  const base = [
+    { v: 1, ts: '2026-01-04T00:00:00.000Z', tool: 'web_search', callId: 'append-a', queries: ['alpha'], ok: true },
+    { v: 1, ts: '2026-01-04T00:00:01.000Z', tool: 'web_search', callId: 'append-b', queries: ['bravo'], ok: true },
+    { v: 1, ts: '2026-01-04T00:00:02.000Z', tool: 'web_search', callId: 'append-c', queries: ['charlie'], ok: true },
+  ]
+  await writeFile(appendFile, jsonl(base))
+  installLogBrowserRoute(fakeCtx, () => appendFile)
+  const before = await get({ limit: 2 })
+  assert.equal(before.payload.value.total, 3)
+  assert.deepEqual(
+    before.payload.value.records.map((record) => record.callId),
+    ['append-c', 'append-b'],
+  )
+
+  await writeFile(
+    appendFile,
+    jsonl([{ v: 1, ts: '2026-01-04T00:00:03.000Z', tool: 'web_search', callId: 'append-d', queries: ['delta'], ok: true }]),
+    { flag: 'a' },
+  )
+  const after = await get({ limit: 2 })
+  assert.equal(after.payload.value.total, 4, 'the cached index is extended by the appended record')
+  assert.deepEqual(
+    after.payload.value.records.map((record) => record.callId),
+    ['append-d', 'append-c'],
+    'page one shows the appended record',
+  )
+  const earlier = await get({ offset: 2, limit: 2 })
+  assert.deepEqual(
+    earlier.payload.value.records.map((record) => record.callId),
+    ['append-b', 'append-a'],
+    'offsets indexed before the append stay valid',
+  )
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
+// Rotation indexes the new active file while the rotated sibling keeps its own
+// index, so pagination spans both files with a correct total.
+{
+  const active = join(tmpDir, 'rotating.jsonl')
+  await writeFile(
+    active,
+    jsonl([
+      { v: 1, ts: '2026-01-05T00:00:00.000Z', tool: 'web_search', callId: 'rot-a', queries: ['old alpha'], ok: true },
+      { v: 1, ts: '2026-01-05T00:00:01.000Z', tool: 'web_search', callId: 'rot-b', queries: ['old bravo'], ok: true },
+    ]),
+  )
+  installLogBrowserRoute(fakeCtx, () => active)
+  const first = await get({ limit: 1 })
+  assert.equal(first.payload.value.total, 2)
+  assert.deepEqual(first.payload.value.records.map((record) => record.callId), ['rot-b'])
+
+  const rotated = join(tmpDir, 'rotating.jsonl.2026-01-05T00-00-02-000Z')
+  await rename(active, rotated)
+  const rotatedTime = new Date('2026-01-05T00:00:02.000Z')
+  await utimes(rotated, rotatedTime, rotatedTime)
+  await writeFile(
+    active,
+    jsonl([
+      { v: 1, ts: '2026-01-05T00:00:03.000Z', tool: 'web_search', callId: 'rot-c', queries: ['new charlie'], ok: true },
+      { v: 1, ts: '2026-01-05T00:00:04.000Z', tool: 'web_search', callId: 'rot-d', queries: ['new delta'], ok: true },
+    ]),
+  )
+
+  const all = await get({ limit: 10 })
+  assert.equal(all.payload.value.total, 4, 'rotated and active files are both counted')
+  assert.deepEqual(
+    all.payload.value.records.map((record) => record.callId),
+    ['rot-d', 'rot-c', 'rot-b', 'rot-a'],
+    'the rotated file stays older than the new active file',
+  )
+  const crossing = await get({ offset: 1, limit: 2 })
+  assert.deepEqual(
+    crossing.payload.value.records.map((record) => record.callId),
+    ['rot-c', 'rot-b'],
+    'a page can span the rotation boundary',
+  )
+  const filtered = await get({ q: 'old' })
+  assert.equal(filtered.payload.value.total, 2, 'the rotated file index keeps filtering correctly')
+  installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
+}
+
+// A truncated or replaced file is rebuilt instead of failing the read; the
+// response reflects the new contents.
+{
+  const shrinking = join(tmpDir, 'shrinking.jsonl')
+  await writeFile(
+    shrinking,
+    jsonl([
+      { v: 1, ts: '2026-01-06T00:00:00.000Z', tool: 'web_fetch', callId: 'shrink-a', url: 'https://a.test', ok: true },
+      { v: 1, ts: '2026-01-06T00:00:01.000Z', tool: 'web_fetch', callId: 'shrink-b', url: 'https://b.test', ok: true },
+      { v: 1, ts: '2026-01-06T00:00:02.000Z', tool: 'web_fetch', callId: 'shrink-c', url: 'https://c.test', ok: true },
+    ]),
+  )
+  installLogBrowserRoute(fakeCtx, () => shrinking)
+  const before = await get()
+  assert.equal(before.payload.value.total, 3)
+
+  // Truncate in place: the inode is unchanged, but the file is now shorter.
+  await writeFile(
+    shrinking,
+    jsonl([{ v: 1, ts: '2026-01-06T00:00:03.000Z', tool: 'web_fetch', callId: 'shrink-new', url: 'https://new.test', ok: true }]),
+  )
+  const truncated = await get()
+  assert.equal(truncated.status, 200)
+  assert.equal(truncated.payload.ok, true, 'a truncated file does not fail the route')
+  assert.equal(truncated.payload.value.total, 1)
+  assert.deepEqual(truncated.payload.value.records.map((record) => record.callId), ['shrink-new'])
+
+  // Replace the inode too: write a temp file and rename it over the path.
+  const replacement = join(tmpDir, 'shrinking.replacement')
+  await writeFile(
+    replacement,
+    jsonl([
+      { v: 1, ts: '2026-01-06T00:00:04.000Z', tool: 'web_fetch', callId: 'replace-a', url: 'https://replacement.test', ok: true },
+      { v: 1, ts: '2026-01-06T00:00:05.000Z', tool: 'web_fetch', callId: 'replace-b', url: 'https://replacement.test/2', ok: true },
+    ]),
+  )
+  await rename(replacement, shrinking)
+  const replaced = await get()
+  assert.equal(replaced.payload.ok, true, 'a replaced inode does not fail the route')
+  assert.equal(replaced.payload.value.total, 2)
+  assert.deepEqual(replaced.payload.value.records.map((record) => record.callId), ['replace-b', 'replace-a'])
   installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
 }
 
