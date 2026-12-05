@@ -54,6 +54,30 @@ export const STATS_TOP_SOURCE_HOSTS = Number.MAX_SAFE_INTEGER
 /** Calls at or above this duration count as slow in the quality block. */
 export const STATS_SLOW_CALL_MS = 3_000
 
+/**
+ * Duration samples retained for percentile estimates. Exact totals (count, sum,
+ * slow-call count) are kept separately, so the reservoir only bounds memory; a
+ * window with more calls than this reports approximate percentiles instead of
+ * growing the payload without limit.
+ */
+export const STATS_DURATION_SAMPLES = 2_048
+
+/** Slowest calls retained for the per-call drawer list. */
+export const STATS_DURATION_TOP = 200
+
+/**
+ * Concurrent aggregations allowed per host process. Extra requests wait for a
+ * slot instead of stacking cold scans and workers, which is what keeps a burst
+ * of `refresh=1` requests from multiplying full scans.
+ */
+const STATS_MAX_CONCURRENT_SCANS = 2
+
+/**
+ * Minimum gap between two forced (cache-bypassing) scans. A burst of refreshed
+ * panels therefore reuses one scan instead of firing one full scan each.
+ */
+const STATS_REFRESH_COOLDOWN_MS = 3_000
+
 /** Result cache lifetime; a manual refresh bypasses it. */
 const CACHE_TTL_MS = 60_000
 
@@ -122,6 +146,9 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} sourceHosts
  * @property {number[]} durations
  * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
+ * @property {number} durationCount
+ * @property {number} durationSum
+ * @property {number} durationSlow
  * @property {number} turnSummaries
  * @property {number} turnCited
  * @property {number} turnReturned
@@ -164,12 +191,17 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} sourceHosts
  * @property {number[]} durations
  * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
+ * @property {number} durationCount
+ * @property {number} durationSum
+ * @property {number} durationSlow
  * @property {number} turnSummaries
  * @property {number} turnCited
  * @property {number} turnReturned
  * @property {Set<string>} windowSourceKeys
  * @property {Set<string>} windowCitedKeys
  * @property {Map<string, { turn: number, cited: number, returned: number }>} citationSessions
+ * @property {Record<string, number>} [scannedOffsets] - consumed bytes per file,
+ *   when the aggregate came from a cold scan
  */
 
 /** One top-N keyword distribution. */
@@ -235,6 +267,8 @@ const CACHE_MAX_ENTRIES = 8
  *     window: { cited: number, returned: number, rate: number },
  *   },
  * }} quality
+ * @property {{ writes?: number, failures?: number, dropped?: number, rotations?: number, file?: string }} [writer] -
+ *   audit-writer health, when the host exposes it
  */
 
 /** Date fields used for the `YYYY-MM-DD` day key. */
@@ -476,6 +510,68 @@ const persistentLoaded = new Set()
 /** Pending sidecar writes, keyed by sidecar path. */
 /** @type {Map<string, ReturnType<typeof setTimeout>>} */
 const persistTimers = new Map()
+
+/**
+ * One aggregation runs per window at a time. Two requests with different file
+ * signatures share the same incremental state, and folding both deltas into it
+ * concurrently would count the appended records twice.
+ * @type {Map<string, Promise<void>>}
+ */
+const windowLocks = new Map()
+
+/** Granted aggregation slots; bounded by `STATS_MAX_CONCURRENT_SCANS`. */
+let activeScanSlots = 0
+
+/** Requests waiting for an aggregation slot. @type {Array<() => void>} */
+const scanSlotWaiters = []
+
+/** Last time a cache-bypassing scan actually started, for the refresh cooldown. */
+let lastForcedRefreshAt = 0
+
+/**
+ * Run one task with exclusive access to a statistics window.
+ * @template T
+ * @param {string} key - window key.
+ * @param {() => Promise<T>} task - work to serialize.
+ * @returns {Promise<T>} the task's result.
+ */
+function withWindowLock(key, task) {
+  const previous = windowLocks.get(key) ?? Promise.resolve()
+  const run = previous.then(task, task)
+  const gate = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  windowLocks.set(key, gate)
+  void gate.then(() => {
+    if (windowLocks.get(key) === gate) windowLocks.delete(key)
+  })
+  return run
+}
+
+/**
+ * Take an aggregation slot, waiting when the process is already saturating.
+ * @returns {Promise<void>}
+ */
+function acquireScanSlot() {
+  if (activeScanSlots < STATS_MAX_CONCURRENT_SCANS) {
+    activeScanSlots += 1
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    scanSlotWaiters.push(resolve)
+  })
+}
+
+/** Give an aggregation slot back, handing it straight to the next waiter. */
+function releaseScanSlot() {
+  const next = scanSlotWaiters.shift()
+  if (next !== undefined) {
+    next()
+    return
+  }
+  activeScanSlots = Math.max(0, activeScanSlots - 1)
+}
 
 /** Host timezone, used when the browser sends none or an invalid one. */
 /**
@@ -785,6 +881,47 @@ function callDuration(record) {
 }
 
 /**
+ * Keep the slowest calls for the drawer without retaining every call.
+ *
+ * The retained list is bounded by `STATS_DURATION_TOP`; when it is full the
+ * fastest retained call is replaced, so the list always holds the slowest N
+ * calls seen so far. Insertion is O(N) on a full list, which is cheap at
+ * N = 200 and avoids a heap plus its ordering losses.
+ *
+ * @param {ScanState} state
+ * @param {{ tool: string, ts: string, ms: number, label: string }} call
+ * @returns {void}
+ */
+function retainDurationCall(state, call) {
+  const calls = state.durationCalls
+  if (calls.length < STATS_DURATION_TOP) {
+    calls.push(call)
+    return
+  }
+  let fastestIndex = 0
+  for (let index = 1; index < calls.length; index += 1) {
+    if (calls[index].ms < calls[fastestIndex].ms) fastestIndex = index
+  }
+  if (call.ms > calls[fastestIndex].ms) calls[fastestIndex] = call
+}
+
+/**
+ * Record one call duration in the bounded reservoirs and the exact totals.
+ *
+ * @param {ScanState} state
+ * @param {number} ms
+ * @param {{ tool: string, ts: string, ms: number, label: string }} call
+ * @returns {void}
+ */
+function addDurationSample(state, ms, call) {
+  state.durationCount += 1
+  state.durationSum += ms
+  if (ms >= STATS_SLOW_CALL_MS) state.durationSlow += 1
+  if (state.durations.length < STATS_DURATION_SAMPLES) state.durations.push(ms)
+  retainDurationCall(state, call)
+}
+
+/**
  * Fold one in-window `web_fetch` record into the fetch counters. Fetch
  * metrics stay separate from search calls so the existing "search count"
  * meaning never changes.
@@ -803,8 +940,7 @@ function foldFetch(record, state) {
   if (record.truncated === true) state.fetchTruncated += 1
   const duration = callDuration(record)
   if (duration !== undefined) {
-    state.durations.push(duration)
-    state.durationCalls.push({
+    addDurationSample(state, duration, {
       tool: record.tool,
       ts,
       ms: duration,
@@ -911,14 +1047,13 @@ function foldRecord(record, state) {
   }
   const duration = callDuration(record)
   if (duration !== undefined) {
-    state.durations.push(duration)
     const label = Array.isArray(record.queries)
       ? record.queries
           .filter((/** @type {unknown} */ query) => typeof query === 'string' && query.trim() !== '')
           .join(' · ')
           .slice(0, 240)
       : ''
-    state.durationCalls.push({ tool: record.tool, ts, ms: duration, label })
+    addDurationSample(state, duration, { tool: record.tool, ts, ms: duration, label })
   }
   if (record.truncated === true) state.searchTruncated += 1
   if (record.ok === false) {
@@ -963,22 +1098,42 @@ function foldRecord(record, state) {
 /**
  * Read one JSONL file and fold its in-window `web_search`, `web_fetch`,
  * and turn-summary records.
+ *
+ * Returns the byte offset of the last complete line consumed. The caller seeds
+ * the incremental state with that offset instead of re-stamping the file size
+ * afterwards: bytes appended while this scan was running are then read by the
+ * next delta instead of being silently marked as consumed.
+ *
+ * The scan stops at the size observed before reading and leaves any unterminated
+ * tail line for the next delta, so a record can never be folded twice.
+ *
  * @param {string} file
  * @param {ScanState} state
+ * @returns {Promise<number | undefined>} consumed bytes, or undefined when unreadable.
  */
 async function scanFile(file, state) {
   /** @type {ReturnType<typeof createReadStream> | undefined} */
   let stream
+  let info
   try {
-    await stat(file)
+    info = await stat(file)
   } catch (error) {
     if (getErrorCode(error) !== 'ENOENT') state.unreadable += 1
-    return
+    return undefined
   }
+  if (!info.isFile()) return undefined
+  const size = info.size
+  if (size === 0) return 0
+  let consumed = 0
   try {
-    stream = createReadStream(file, { encoding: 'utf8' })
+    // The writer always terminates a record with a single `\n`, so a line's
+    // UTF-8 byte length plus its terminator is its exact length on disk.
+    stream = createReadStream(file, { encoding: 'utf8', end: size - 1 })
     const reader = createInterface({ input: stream, crlfDelay: Infinity })
     for await (const line of reader) {
+      const bytes = Buffer.byteLength(line, 'utf8') + 1
+      if (consumed + bytes > size) break
+      consumed += bytes
       const trimmed = line.trim()
       if (trimmed === '') continue
       let record
@@ -994,6 +1149,7 @@ async function scanFile(file, state) {
   } finally {
     if (stream !== undefined) stream.destroy()
   }
+  return consumed
 }
 
 /**
@@ -1051,6 +1207,9 @@ function createScanState(timeZone, labels, maxKeywords) {
     sourceHosts: new Map(),
     durations: [],
     durationCalls: [],
+    durationCount: 0,
+    durationSum: 0,
+    durationSlow: 0,
     turnSummaries: 0,
     turnCited: 0,
     turnReturned: 0,
@@ -1111,6 +1270,9 @@ function finalizeStatsState(state, fileCount, meta) {
     sourceHosts: state.sourceHosts,
     durations: state.durations,
     durationCalls: state.durationCalls,
+    durationCount: state.durationCount,
+    durationSum: state.durationSum,
+    durationSlow: state.durationSlow,
     turnSummaries: state.turnSummaries,
     turnCited: state.turnCited,
     turnReturned: state.turnReturned,
@@ -1118,6 +1280,43 @@ function finalizeStatsState(state, fileCount, meta) {
     windowCitedKeys: state.windowCitedKeys,
     citationSessions: state.citationSessions,
   }
+}
+
+/**
+ * Exact sample count for an aggregate, falling back to the retained samples for
+ * cores produced before the bounded reservoirs existed.
+ * @param {any} core
+ * @returns {number}
+ */
+function readDurationCount(core) {
+  if (typeof core.durationCount === 'number' && Number.isFinite(core.durationCount)) return core.durationCount
+  return Array.isArray(core.durations) ? core.durations.length : 0
+}
+
+/**
+ * Exact sample sum for an aggregate, with the same legacy fallback.
+ * @param {any} core
+ * @returns {number}
+ */
+function readDurationSum(core) {
+  if (typeof core.durationSum === 'number' && Number.isFinite(core.durationSum)) return core.durationSum
+  if (!Array.isArray(core.durations)) return 0
+  let sum = 0
+  for (const value of core.durations) if (Number.isFinite(value)) sum += value
+  return sum
+}
+
+/**
+ * Exact slow-call count for an aggregate, with the same legacy fallback.
+ * @param {any} core
+ * @returns {number}
+ */
+function readDurationSlow(core) {
+  if (typeof core.durationSlow === 'number' && Number.isFinite(core.durationSlow)) return core.durationSlow
+  if (!Array.isArray(core.durations)) return 0
+  let slow = 0
+  for (const value of core.durations) if (Number.isFinite(value) && value >= STATS_SLOW_CALL_MS) slow += 1
+  return slow
 }
 
 /**
@@ -1152,6 +1351,9 @@ function stateFromCore(core) {
     sourceHosts: core.sourceHosts,
     durations: core.durations,
     durationCalls: core.durationCalls,
+    durationCount: readDurationCount(core),
+    durationSum: readDurationSum(core),
+    durationSlow: readDurationSlow(core),
     turnSummaries: core.turnSummaries,
     turnCited: core.turnCited,
     turnReturned: core.turnReturned,
@@ -1213,8 +1415,16 @@ function mergeCoreIntoState(state, core) {
   for (const [key, count] of core.fetchErrors) state.fetchErrors.set(key, (state.fetchErrors.get(key) ?? 0) + count)
   state.searchTruncated += core.searchTruncated
   for (const [host, count] of core.sourceHosts) state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + count)
-  state.durations.push(...core.durations)
-  state.durationCalls.push(...core.durationCalls)
+  // Bounded merge: the reservoirs are capped, so a delta can never grow them
+  // past the cap (and spreading a huge array would risk a stack overflow).
+  state.durationCount += readDurationCount(core)
+  state.durationSum += readDurationSum(core)
+  state.durationSlow += readDurationSlow(core)
+  for (const value of core.durations) {
+    if (state.durations.length >= STATS_DURATION_SAMPLES) break
+    if (Number.isFinite(value)) state.durations.push(value)
+  }
+  for (const call of core.durationCalls) retainDurationCall(state, call)
   state.turnSummaries += core.turnSummaries
   state.turnCited += core.turnCited
   state.turnReturned += core.turnReturned
@@ -1254,8 +1464,17 @@ export async function aggregateStatsCore(files, options = {}) {
 
   const labels = buildDayWindow(timeZone, days, now)
   const state = createScanState(timeZone, labels, maxKeywords)
-  for (const file of files) await scanFile(file, state)
-  return finalizeStatsState(state, files.length, { timeZone, labels, now })
+  /** @type {Record<string, number>} */
+  const scannedOffsets = {}
+  for (const file of files) {
+    const consumed = await scanFile(file, state)
+    if (typeof consumed === 'number') scannedOffsets[file] = consumed
+  }
+  const core = finalizeStatsState(state, files.length, { timeZone, labels, now })
+  // Consumed offsets travel with the aggregate so the route can seed its
+  // incremental state without racing an append (see `seedIncremental`).
+  core.scannedOffsets = scannedOffsets
+  return core
 }
 
 /**
@@ -1267,8 +1486,9 @@ function estimateCoreBytes(core) {
   let bytes = 8192
   bytes += core.buckets.size * 96
   bytes += core.daySessions.size * 64
-  bytes += core.durations.length * 8
-  bytes += core.durationCalls.length * 96
+  bytes += (core.durations?.length ?? 0) * 8
+  bytes += (core.durationCalls?.length ?? 0) * 128
+  for (const call of core.durationCalls ?? []) bytes += Buffer.byteLength(String(call.label ?? ''), 'utf8')
   bytes += core.queryMap.size * 80
   bytes += core.termMap.size * 80
   bytes += core.fetchStatuses.size * 80
@@ -1446,6 +1666,9 @@ function serializeIncremental(windowKey, entry) {
       sourceHosts: [...entry.state.sourceHosts.entries()],
       durations: entry.state.durations,
       durationCalls: entry.state.durationCalls,
+      durationCount: entry.state.durationCount,
+      durationSum: entry.state.durationSum,
+      durationSlow: entry.state.durationSlow,
       turnSummaries: entry.state.turnSummaries,
       turnCited: entry.state.turnCited,
       turnReturned: entry.state.turnReturned,
@@ -1516,6 +1739,9 @@ function deserializeIncremental(data, windowKey) {
     sourceHosts: new Map(Array.isArray(raw.sourceHosts) ? raw.sourceHosts : []),
     durations: Array.isArray(raw.durations) ? raw.durations : [],
     durationCalls: Array.isArray(raw.durationCalls) ? raw.durationCalls : [],
+    durationCount: readDurationCount(raw),
+    durationSum: readDurationSum(raw),
+    durationSlow: readDurationSlow(raw),
     turnSummaries: raw.turnSummaries ?? 0,
     turnCited: raw.turnCited ?? 0,
     turnReturned: raw.turnReturned ?? 0,
@@ -1589,6 +1815,18 @@ function schedulePersistIncremental(activeFile, windowKey, entry) {
 async function seedIncremental(key, core, files, timeZone, days) {
   const state = stateFromCore(core)
   const stamps = await stampFiles(files)
+  // Prefer the offsets the cold scan actually consumed: re-stamping the current
+  // size would mark records appended during the scan as already folded and drop
+  // them from every later delta.
+  const scanned = core.scannedOffsets
+  if (scanned !== undefined && typeof scanned === 'object') {
+    for (const [file, offset] of Object.entries(scanned)) {
+      const stamp = stamps.get(file)
+      if (stamp === undefined) continue
+      if (!Number.isInteger(offset) || offset < 0 || offset > stamp.size) continue
+      stamp.offset = offset
+    }
+  }
   const bytes = estimateCoreBytes(core)
   const previous = incrementalCache.get(key)
   if (previous !== undefined) incrementalBytes -= previous.bytes
@@ -1873,25 +2111,41 @@ function rankCounts(map, limit) {
 }
 
 /**
- * Summarize call durations without retaining the raw sample list.
+ * Summarize call durations from the bounded samples plus the exact counters.
  *
- * @param {number[]} values
- * @returns {{ samples: number, avg: number, p50: number, p95: number, slowCalls: number, thresholdMs: number }}
+ * `samples` stays the true call count so the panel's numbers keep their meaning;
+ * `retainedSamples` tells the UI how many observations back the percentiles.
+ *
+ * @param {number[]} values - retained duration samples (may be a reservoir).
+ * @param {number} count - exact number of calls with a duration.
+ * @param {number} sum - exact sum of those durations.
+ * @param {number} slow - exact number of calls at or above the slow threshold.
+ * @returns {{ samples: number, retainedSamples: number, avg: number, p50: number, p95: number, slowCalls: number, thresholdMs: number }}
  */
-function durationSummary(values) {
-  if (values.length === 0) {
-    return { samples: 0, avg: 0, p50: 0, p95: 0, slowCalls: 0, thresholdMs: STATS_SLOW_CALL_MS }
+function durationSummary(values, count, sum, slow) {
+  const samples = Number.isFinite(count) ? count : values.length
+  if (values.length === 0 || samples === 0) {
+    return {
+      samples: 0,
+      retainedSamples: 0,
+      avg: 0,
+      p50: 0,
+      p95: 0,
+      slowCalls: 0,
+      thresholdMs: STATS_SLOW_CALL_MS,
+    }
   }
   const sorted = [...values].sort((left, right) => left - right)
   const at = (/** @type {number} */ ratio) =>
     sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * ratio))]
-  const total = sorted.reduce((sum, value) => sum + value, 0)
+  const total = Number.isFinite(sum) ? sum : sorted.reduce((acc, value) => acc + value, 0)
   return {
-    samples: sorted.length,
-    avg: Math.round(total / sorted.length),
+    samples,
+    retainedSamples: sorted.length,
+    avg: Math.round(total / samples),
     p50: Math.round(at(0.5)),
     p95: Math.round(at(0.95)),
-    slowCalls: sorted.filter((value) => value >= STATS_SLOW_CALL_MS).length,
+    slowCalls: Number.isFinite(slow) ? slow : sorted.filter((value) => value >= STATS_SLOW_CALL_MS).length,
     thresholdMs: STATS_SLOW_CALL_MS,
   }
 }
@@ -1995,10 +2249,16 @@ function shapeResult(result) {
         count,
       })),
       duration: /** @type {any} */ ({
-        ...durationSummary(result.durations),
+        ...durationSummary(
+          result.durations,
+          readDurationCount(result),
+          readDurationSum(result),
+          readDurationSlow(result),
+        ),
         calls: [...result.durationCalls].sort(
           (left, right) => right.ms - left.ms || left.ts.localeCompare(right.ts),
         ),
+        callsTruncated: readDurationCount(result) > result.durationCalls.length,
       }),
       citation: {
         turns: result.turnSummaries,
@@ -2105,10 +2365,11 @@ function remember(key, value) {
  * @param {() => string} getFile - returns the current active log path.
  * @param {any} connection - the host's connection service.
  * @param {() => boolean} isEnabled - live master-switch getter.
+ * @param {(() => Record<string, any> | undefined) | undefined} getWriterHealth - audit-writer counters.
  * @param {import('node:http').IncomingMessage} request - incoming request.
  * @param {import('node:http').ServerResponse} response - outgoing response.
  */
-async function handleStats(getFile, connection, isEnabled, request, response) {
+async function handleStats(getFile, connection, isEnabled, getWriterHealth, request, response) {
   if (isClosed(response)) return
   if (!isEnabled()) {
     sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
@@ -2134,7 +2395,6 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     const days = clampDays(paramOf(request, 'days') || undefined)
     const timeZone = resolveTimeZone(paramOf(request, 'tz'))
     const keywordFilter = normalizeKeywordFilter(paramOf(request, 'q'))
-    const refresh = paramOf(request, 'refresh') === '1'
     const format = paramOf(request, 'format').trim()
     if (format !== '' && format !== 'json') {
       sendJson(response, 400, {
@@ -2152,14 +2412,19 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
     const persistKey = activeFile + '|' + windowKey
     // The filter is applied after the scan: changing q reuses the same core.
     const key = `${windowKey}|${signature}`
+    // A refresh bypasses the cache, but at most once per cooldown: a burst of
+    // refreshed panels must not turn into a burst of full scans.
+    const refresh =
+      paramOf(request, 'refresh') === '1' && Date.now() - lastForcedRefreshAt >= STATS_REFRESH_COOLDOWN_MS
     const hit = cache.get(key)
     let core
     if (!refresh && hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) {
       core = hit.value
     } else {
-      // A burst of panels opening at once must not launch one full scan per
-      // request. The first miss owns the work; the rest await the same result.
-      let pending = inFlight.get(key)
+      // A burst of identical requests shares one aggregation. Forced scans take
+      // their own slot, so a refresh never silently returns a cached-path result.
+      const flightKey = (refresh ? 'refresh|' : 'cached|') + key
+      let pending = inFlight.get(flightKey)
       if (pending === undefined) {
         pending = (async () => {
           let result
@@ -2176,7 +2441,15 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
             const incremental = incrementalCache.get(windowKey)
             if (incremental !== undefined) {
               try {
-                result = await updateIncremental(incremental, files, timeZone, days, labels, now)
+                // Serialize per window: two requests with different signatures
+                // can reach the same incremental state, and folding both deltas
+                // into it concurrently would count records twice. The state is
+                // re-read inside the lock because the previous holder may have
+                // replaced it (rebuild + reseed) while this request waited.
+                result = await withWindowLock(windowKey, () => {
+                  const current = incrementalCache.get(windowKey) ?? incremental
+                  return updateIncremental(current, files, timeZone, days, labels, now)
+                })
               } catch {
                 result = undefined
               }
@@ -2184,26 +2457,59 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
             }
           }
           if (result === undefined) {
-            result = await runStatsCoreInWorker(files, { days, timeZone, now })
-            if (result === undefined) {
-              result = await aggregateStatsCore(files, { days, timeZone, now })
+            // Bound cold scans and worker starts to one slot per window pair so
+            // an unauthenticated burst (or an automated refresh loop) cannot
+            // stack full scans; the request waits instead of failing.
+            await acquireScanSlot()
+            try {
+              result = await withWindowLock(windowKey, async () => {
+                if (refresh) lastForcedRefreshAt = Date.now()
+                const cold = await runStatsCoreInWorker(files, { days, timeZone, now })
+                if (cold !== undefined) return cold
+                return aggregateStatsCore(files, { days, timeZone, now })
+              })
+            } finally {
+              releaseScanSlot()
             }
             await seedIncremental(windowKey, result, files, timeZone, days)
           }
           const entry = incrementalCache.get(windowKey)
           if (entry !== undefined) schedulePersistIncremental(activeFile, windowKey, entry)
           remember(key, result)
-          if (!refresh) void prewarmNextWindow(activeFile, files, days, timeZone, now)
+          if (!refresh) {
+            // Prewarming is a full scan too, so it waits for a slot instead of
+            // quietly adding an unbounded scan next to the request that spawned it.
+            void (async () => {
+              await acquireScanSlot()
+              try {
+                await prewarmNextWindow(activeFile, files, days, timeZone, now)
+              } catch {
+                /* prewarming is an optimization only */
+              } finally {
+                releaseScanSlot()
+              }
+            })()
+          }
           return result
         })()
           .finally(() => {
-            inFlight.delete(key)
+            inFlight.delete(flightKey)
           })
-        inFlight.set(key, pending)
+        inFlight.set(flightKey, pending)
       }
       core = await pending
     }
     const value = shapeResult({ ...core, keywordFilter })
+    // Audit-log writers are best-effort; surfacing their counters turns a silent
+    // gap in the log into something the panel can show.
+    if (typeof getWriterHealth === 'function') {
+      try {
+        const health = getWriterHealth()
+        if (health !== null && typeof health === 'object') value.writer = health
+      } catch {
+        /* health is advisory only */
+      }
+    }
     if (format === 'json') {
       // A snapshot is the bare statistics value, not the route envelope, so
       // it can be archived and compared directly.
@@ -2231,8 +2537,10 @@ async function handleStats(getFile, connection, isEnabled, request, response) {
  * @param {any} ctx - host plugin context.
  * @param {() => string} getFile - returns the current active log path.
  * @param {() => boolean} [isEnabled] - live master-switch getter.
+ * @param {(() => { writes?: number, failures?: number, dropped?: number, rotations?: number, file?: string } | undefined)} [getWriterHealth] -
+ *   optional audit-writer counter getter, surfaced in the payload.
  */
-export function installStatsRoute(ctx, getFile, isEnabled = () => true) {
+export function installStatsRoute(ctx, getFile, isEnabled = () => true, getWriterHealth) {
   if (typeof ctx?.inject !== 'function') return
   const getter = typeof getFile === 'function' ? getFile : () => ''
   ctx.inject(['webServer', 'connection'], (/** @type {any} */ scope) => {
@@ -2244,7 +2552,7 @@ export function installStatsRoute(ctx, getFile, isEnabled = () => true) {
           handler: (
             /** @type {import('node:http').IncomingMessage} */ request,
             /** @type {import('node:http').ServerResponse} */ response,
-          ) => handleStats(getter, scope.connection, isEnabled, request, response),
+          ) => handleStats(getter, scope.connection, isEnabled, getWriterHealth, request, response),
         }),
       'web-search-insights: stats route',
     )

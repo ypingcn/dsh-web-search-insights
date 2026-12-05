@@ -5,17 +5,21 @@
  *   node test/stats.test.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
   aggregateLogs,
+  aggregateStatsCore,
   buildDayWindow,
   clampDays,
   installStatsRoute,
   listLogFiles,
   resolveTimeZone,
+  scanDeltaStatsCore,
   splitTerms,
+  STATS_DURATION_SAMPLES,
+  STATS_DURATION_TOP,
   STATS_PATH,
 } from '../src/stats.js'
 
@@ -703,6 +707,103 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(typeof sidecar.windowKey, 'string')
   assert.ok(sidecar.state.totals.calls >= 3)
   assert.ok(Array.isArray(sidecar.state.buckets))
+}
+
+// --- A cold scan never marks bytes it did not fold as consumed ---
+{
+  const offsetFile = join(tmpDir, 'offsets.jsonl')
+  const firstLine = jsonl([search('2026-03-05T10:00:00.000Z', ['Offset one'])])
+  // Leave the second record unterminated: a crash or a concurrent append can
+  // expose a partial line, and folding it (or skipping it forever) would be
+  // worse than reading it again once it is complete.
+  const secondLine = JSON.stringify(search('2026-03-05T10:01:00.000Z', ['Offset two']))
+  await writeFile(offsetFile, firstLine + secondLine)
+  const options = { days: 2, timeZone: 'UTC', now: Date.parse('2026-03-05T12:00:00.000Z') }
+  const cold = await aggregateStatsCore([offsetFile], options)
+  assert.equal(cold.totals.calls, 1, 'an unterminated tail line is not folded')
+  assert.equal(
+    cold.scannedOffsets[offsetFile],
+    Buffer.byteLength(firstLine),
+    'the reported offset stops at the last complete line',
+  )
+  await appendFile(offsetFile, '\n')
+  const resumed = await aggregateStatsCore([offsetFile], { ...options })
+  assert.equal(resumed.totals.calls, 2, 'the terminated line is folded by the next scan')
+  assert.equal(resumed.scannedOffsets[offsetFile], Buffer.byteLength(firstLine + secondLine + '\n'))
+  // The incremental reader consumes the same window exactly once.
+  const delta = await scanDeltaStatsCore(offsetFile, cold.scannedOffsets[offsetFile], options)
+  assert.equal(delta.core.totals.calls, 1)
+  assert.equal(delta.stamp.offset, Buffer.byteLength(firstLine + secondLine + '\n'))
+}
+
+// --- Duration retention is bounded while the totals stay exact ---
+{
+  const durationFile = join(tmpDir, 'durations.jsonl')
+  const total = STATS_DURATION_SAMPLES + 500
+  const stamp = new Date(Date.now() - 5_000).toISOString()
+  const records = []
+  for (let index = 0; index < total; index += 1) {
+    records.push(search(stamp, ['Duration ' + index], { executeMs: index }))
+  }
+  await writeFile(durationFile, jsonl(records))
+  const core = await aggregateStatsCore([durationFile], { days: 2, timeZone: 'UTC' })
+  assert.equal(core.durationCount, total, 'the exact call count is kept')
+  assert.equal(core.durationSum, (total * (total - 1)) / 2, 'the exact sum is kept')
+  assert.equal(core.durations.length, STATS_DURATION_SAMPLES, 'samples are capped')
+  assert.equal(core.durationCalls.length, STATS_DURATION_TOP, 'the drawer list is capped')
+  const slowest = core.durationCalls.map((call) => call.ms).sort((left, right) => left - right)
+  assert.equal(slowest[0], total - STATS_DURATION_TOP, 'only the slowest calls are retained')
+
+  activeFile = durationFile
+  const { payload } = await get({ rawQuery: '?days=2&tz=UTC' })
+  assert.equal(payload.value.quality.duration.samples, total)
+  assert.equal(payload.value.quality.duration.retainedSamples, STATS_DURATION_SAMPLES)
+  assert.equal(payload.value.quality.duration.calls.length, STATS_DURATION_TOP)
+  assert.equal(payload.value.quality.duration.callsTruncated, true)
+  assert.equal(payload.value.quality.duration.avg, Math.round(((total - 1) / 2)))
+  activeFile = routeFile
+}
+
+// --- A burst of distinct windows waits for a scan slot instead of hanging ---
+{
+  const zones = ['UTC', 'Asia/Shanghai', 'Asia/Tokyo', 'Europe/Berlin', 'America/New_York', 'Australia/Sydney']
+  const baseline = (await get({ days: 7, tz: 'UTC' })).payload.value.totals.calls
+  const results = await Promise.all(zones.map((tz, index) => get({ days: 7 + index, tz })))
+  for (const result of results) {
+    assert.equal(result.status, 200)
+    assert.equal(result.payload.ok, true)
+    assert.equal(result.payload.value.totals.calls, baseline, 'every window sees the same records')
+  }
+}
+
+// --- Concurrent requests for one window fold an append exactly once ---
+{
+  const concurrentFile = join(tmpDir, 'concurrent.jsonl')
+  const base = new Date(Date.now() - 60_000).toISOString()
+  const extra = new Date(Date.now() - 30_000).toISOString()
+  await writeFile(concurrentFile, jsonl([search(base, ['Concurrent base'])]))
+  activeFile = concurrentFile
+  const first = get({ days: 2, tz: 'UTC' })
+  await writeFile(concurrentFile, jsonl([search(extra, ['Concurrent extra'])]), { flag: 'a' })
+  const second = get({ days: 2, tz: 'UTC' })
+  const settled = await Promise.all([first, second])
+  for (const result of settled) assert.equal(result.payload.ok, true)
+  const after = await get({ days: 2, tz: 'UTC' })
+  assert.equal(after.payload.value.totals.calls, 2, 'the appended record is folded exactly once')
+  activeFile = routeFile
+}
+
+// --- A refresh cannot force a second full scan inside the cooldown ---
+{
+  const forced = await get({ rawQuery: '?days=7&tz=UTC&refresh=1' })
+  assert.equal(forced.payload.ok, true)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const cooled = await get({ rawQuery: '?days=7&tz=UTC&refresh=1' })
+  assert.equal(
+    cooled.payload.value.generatedAt,
+    forced.payload.value.generatedAt,
+    'a second refresh inside the cooldown reuses the finished scan',
+  )
 }
 
 await rm(tmpDir, { recursive: true, force: true })
