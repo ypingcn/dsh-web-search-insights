@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import React from 'react'
-import TestRenderer, { act } from 'react-test-renderer'
-
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
+import './dom-setup.mjs'
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 
 let captured
-globalThis.window = {
-  __ModuleLoader__: {
-    load(definition) {
-      captured = definition
-    },
+window.__ModuleLoader__ = {
+  load(definition) {
+    captured = definition
   },
 }
 
@@ -163,21 +160,25 @@ function configElement() {
 }
 
 async function mount(element) {
-  let renderer
+  let view
   await act(async () => {
-    renderer = TestRenderer.create(element)
+    const container = document.createElement('div')
+    document.body.append(container)
+    view = render(element, { container, baseElement: container })
   })
-  return renderer
+  return view
 }
 
-async function unmount(renderer) {
-  await act(async () => {
-    renderer.unmount()
-  })
+// Scope row controls to the log list, rather than other disclosure buttons.
+function logRows(view) {
+  return view.getAllByRole('button').filter((button) =>
+    button.hasAttribute('aria-controls') && button.closest('li'),
+  )
 }
 
-function byClass(renderer, className, type) {
-  return renderer.root.find((node) => node.type === type && node.props.className === className)
+function logDetail(view) {
+  const expanded = logRows(view).find((button) => button.getAttribute('aria-expanded') === 'true')
+  return document.getElementById(expanded.getAttribute('aria-controls'))
 }
 
 function response(payload) {
@@ -198,32 +199,29 @@ function deferred() {
 
 const originalFetch = globalThis.fetch
 
-test.after(() => {
+afterEach(() => {
+  cleanup()
   globalThis.fetch = originalFetch
-  delete globalThis.IS_REACT_ACT_ENVIRONMENT
 })
 
-test('quick search keeps results attributed through edits, loading, failure and cancellation', async (context) => {
+test('quick search keeps results attributed through edits, loading, failure and cancellation', async () => {
   const requests = []
   globalThis.fetch = (_url, options) => {
     const pending = deferred()
     requests.push({ options, ...pending })
     return pending.promise
   }
-  const renderer = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-attribution' }))
-  context.after(() => unmount(renderer))
+  const view = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-attribution' }))
   const editQuery = async (value) => act(async () => {
-    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value } })
+    fireEvent.change(view.getByRole('searchbox', { name: t('quick.inputLabel') }), { target: { value } })
   })
   const submit = async () => act(async () => {
-    byClass(renderer, 'wsq-form', 'form').props.onSubmit({ preventDefault() {} })
+    fireEvent.click(view.getByRole('button', { name: t('quick.search'), exact: true }))
   })
-  const hasText = (text) => renderer.root.findAll(
-    (node) => node.type === 'p' && node.children.join('') === text,
-  ).length > 0
+  const hasText = (text) => view.queryAllByText(text, { selector: 'p', exact: true }).length > 0
   const assertOldResults = () => {
     assert.equal(hasText(t('quick.resultQuery', { query: 'alpha' })), true, 'the retained results name their own query')
-    assert.equal(renderer.root.findAllByType('a').some((node) => node.props.href === 'https://alpha.test/'), true)
+    assert.equal(view.queryAllByRole('link').some((node) => node.getAttribute('href') === 'https://alpha.test/'), true)
   }
 
   await editQuery('alpha')
@@ -236,20 +234,20 @@ test('quick search keeps results attributed through edits, loading, failure and 
   assertOldResults()
   await submit()
   assertOldResults()
-  assert.ok(JSON.stringify(renderer.toJSON()).includes(t('quick.searchingQuery', { query: 'beta' })))
+  assert.ok(view.container.textContent.includes(t('quick.searchingQuery', { query: 'beta' })))
   await editQuery('gamma')
   assertOldResults()
-  assert.ok(JSON.stringify(renderer.toJSON()).includes(t('quick.searchingQuery', { query: 'beta' })), 'loading names the submitted query, not the draft')
+  assert.ok(view.container.textContent.includes(t('quick.searchingQuery', { query: 'beta' })), 'loading names the submitted query, not the draft')
   await act(async () => {
     requests[1].resolve(response({ ok: false, error: { message: 'beta failed' } }))
   })
   assertOldResults()
-  assert.equal(byClass(renderer, 'wsq-input', 'input').props.value, 'gamma', 'failure cannot overwrite the newer draft')
+  assert.equal(view.getByRole('searchbox', { name: t('quick.inputLabel') }).value, 'gamma', 'failure cannot overwrite the newer draft')
   assert.equal(hasText(t('quick.searchError', { query: 'beta', message: 'beta failed' })), true)
 
   await submit()
   await act(async () => {
-    byClass(renderer, 'wsq-cancel', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('quick.cancel') }))
   })
   assert.equal(requests[2].options.signal.aborted, true)
   assertOldResults()
@@ -259,48 +257,44 @@ test('quick search keeps results attributed through edits, loading, failure and 
   assertOldResults()
 })
 
-test('quick search preserves a newer draft when results arrive and labels empty results', async (context) => {
+test('quick search preserves a newer draft when results arrive and labels empty results', async () => {
   const pending = deferred()
   globalThis.fetch = () => pending.promise
-  const renderer = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-empty-attribution' }))
-  context.after(() => unmount(renderer))
-  const head = byClass(renderer, 'wsq-head', 'div')
-  assert.ok(head.findAllByType('p').some((node) => node.children.join('') === t('quick.scopeNote')), 'the non-recording note is always visible below the title')
+  const view = await mount(React.createElement(quickSlot.component, { t, sessionId: 'quick-empty-attribution' }))
+  const head = view.getByRole('heading', { name: t('quick.title') }).parentElement.parentElement
+  assert.ok(within(head).getByText(t('quick.scopeNote'), { selector: 'p' }), 'the non-recording note is always visible below the title')
   await act(async () => {
-    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value: 'empty query' } })
+    fireEvent.change(view.getByRole('searchbox', { name: t('quick.inputLabel') }), { target: { value: 'empty query' } })
   })
   await act(async () => {
-    byClass(renderer, 'wsq-form', 'form').props.onSubmit({ preventDefault() {} })
+    fireEvent.click(view.getByRole('button', { name: t('quick.search'), exact: true }))
   })
   await act(async () => {
-    byClass(renderer, 'wsq-input', 'input').props.onChange({ target: { value: 'new draft' } })
+    fireEvent.change(view.getByRole('searchbox', { name: t('quick.inputLabel') }), { target: { value: 'new draft' } })
   })
   await act(async () => {
     pending.resolve(response({ ok: true, value: { sources: [] } }))
   })
-  assert.equal(byClass(renderer, 'wsq-input', 'input').props.value, 'new draft')
-  assert.ok(renderer.root.findAllByType('p').some((node) => node.children.join('') === t('quick.resultQuery', { query: 'empty query' })))
-  assert.ok(renderer.root.findAllByType('p').some((node) => node.children.join('') === t('quick.noResults')))
+  assert.equal(view.getByRole('searchbox', { name: t('quick.inputLabel') }).value, 'new draft')
+  assert.ok(view.getByText(t('quick.resultQuery', { query: 'empty query' }), { selector: 'p', exact: true }))
+  assert.ok(view.getByText(t('quick.noResults'), { selector: 'p', exact: true }))
 })
 
-test('a stale log response cannot replace a newer filtered page', async (context) => {
+test('a stale log response cannot replace a newer filtered page', async () => {
   const requests = []
   globalThis.fetch = (_url, options) => {
     const pending = deferred()
     requests.push({ options, ...pending })
     return pending.promise
   }
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
 
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
   assert.equal(requests.length, 1)
   await act(async () => {
-    renderer.root
-      .find((node) => node.type === 'select' && node.props['aria-label'] === t('log.filterTool'))
-      .props.onChange({ target: { value: 'web_fetch' } })
+    fireEvent.change(view.getByRole('combobox', { name: t('log.filterTool') }), { target: { value: 'web_fetch' } })
   })
   assert.equal(requests.length, 2)
   assert.equal(requests[0].options.signal?.aborted, true, 'changing the filter aborts the older request')
@@ -312,8 +306,7 @@ test('a stale log response cannot replace a newer filtered page', async (context
     await requests[1].promise
   })
   assert.deepEqual(
-    renderer.root.findAll((node) => node.type === 'span' && node.props.className === 'wsl-log-summary')
-      .map((node) => node.children.join('')),
+    logRows(view).map((button) => within(button).getByText('https://fresh.test/').textContent),
     ['https://fresh.test/'],
   )
 
@@ -323,14 +316,13 @@ test('a stale log response cannot replace a newer filtered page', async (context
     await requests[0].promise
   })
   assert.deepEqual(
-    renderer.root.findAll((node) => node.type === 'span' && node.props.className === 'wsl-log-summary')
-      .map((node) => node.children.join('')),
+    logRows(view).map((button) => within(button).getByText('https://fresh.test/').textContent),
     ['https://fresh.test/'],
     'a late response from the aborted request is ignored',
   )
 })
 
-test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
+test('raw log URLs only become links for HTTP and HTTPS', async () => {
   const unsafe = [
     'javascript:alert(1)',
     'data:text/html,<script>alert(1)</script>',
@@ -363,120 +355,113 @@ test('raw log URLs only become links for HTTP and HTTPS', async (context) => {
     })),
   ]
   globalThis.fetch = async () => logResponse(records)
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
 
   const hrefs = []
-  const expandButtons = renderer.root.findAll(
-    (node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle',
-  )
+  const expandButtons = logRows(view)
   for (const button of expandButtons) {
     await act(async () => {
-      button.props.onClick()
+      fireEvent.click(button)
     })
-    hrefs.push(...renderer.root.findAllByType('a').map((node) => node.props.href))
+    hrefs.push(...view.queryAllByRole('link').map((node) => node.getAttribute('href')))
   }
   assert.deepEqual(hrefs, [safe, safe], 'unsafe and malformed URLs remain non-clickable text')
-  const rendered = JSON.stringify(renderer.toJSON())
+  const rendered = view.container.textContent
   assert.match(rendered, /javascript:alert\(1\)/)
   assert.match(rendered, /ftp:\/\/files\.test\/a/)
 })
 
-test('expanded log details align metadata, preserve long queries and reveal every source', async (context) => {
+test('expanded log details align metadata, preserve long queries and reveal every source', async () => {
   const sources = Array.from({ length: 23 }, (_, i) => ({ title: `Source ${i + 1}`, url: `https://source${i + 1}.test/long/path` }))
   const records = [
     { callId: 'detail-search', tool: 'web_search', ok: true, ts: '2026-01-01T00:00:00Z', queries: ['a long query '.repeat(30)], executeMs: 0, queueMs: 12, turn: 4, sources },
     { callId: 'detail-fetch', tool: 'web_fetch', ok: false, ts: '2026-01-01T00:00:01Z', url: 'https://request.test/', finalUrl: 'https://final.test/', statusCode: 404, error: { code: 'HTTP_ERROR', message: 'Page not found' } },
   ]
   globalThis.fetch = async () => logResponse(records)
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
-  await act(async () => { byClass(renderer, 'wsl-log-toggle', 'button').props.onClick() })
-  const buttons = renderer.root.findAll((node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle')
-  await act(async () => { buttons[0].props.onClick() })
-  const searchDetail = byClass(renderer, 'wsl-log-detail', 'div')
-  const searchDetailId = searchDetail.props.id
-  assert.equal(buttons[0].props['aria-controls'], searchDetailId)
-  assert.ok(searchDetail.findAllByType('dl').length > 0, 'metadata has label/value semantics')
-  assert.ok(JSON.stringify(searchDetail.toJSON?.() ?? renderer.toJSON()).includes('0 ms'), 'zero execution time is meaningful')
-  assert.equal(searchDetail.findAllByType('a').length, 23, 'sources beyond the old 20-item cutoff remain reachable')
-  assert.equal(searchDetail.findAllByType('details').length, 0, 'all sources are displayed without a disclosure')
-  assert.equal(searchDetail.findAllByType('summary').length, 0)
-  assert.equal(searchDetail.findAllByType('ol').length, 1, 'all sources share one continuous list')
-  assert.ok(searchDetail.findAllByType('li').some((node) => node.children.includes(records[0].queries[0])), 'full query is preserved')
-  await act(async () => { buttons[1].props.onClick() })
-  const fetchDetail = byClass(renderer, 'wsl-log-detail', 'div')
-  const text = JSON.stringify(renderer.toJSON())
+  const view = await mount(configElement())
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: t('log.open') })) })
+  const buttons = logRows(view)
+  await act(async () => { fireEvent.click(buttons[0]) })
+  const searchDetail = logDetail(view)
+  const searchDetailId = searchDetail.id
+  assert.equal(buttons[0].getAttribute('aria-controls'), searchDetailId)
+  assert.ok(searchDetail.querySelectorAll('dl').length > 0, 'metadata has label/value semantics')
+  assert.ok(searchDetail.textContent.includes('0 ms'), 'zero execution time is meaningful')
+  assert.equal(within(searchDetail).queryAllByRole('link').length, 23, 'sources beyond the old 20-item cutoff remain reachable')
+  assert.equal(searchDetail.querySelectorAll('details').length, 0, 'all sources are displayed without a disclosure')
+  assert.equal(searchDetail.querySelectorAll('summary').length, 0)
+  assert.equal(searchDetail.querySelectorAll('ol').length, 1, 'all sources share one continuous list')
+  assert.ok(within(searchDetail).getByText(records[0].queries[0], { selector: 'li', normalizer: (text) => text }), 'full query is preserved')
+  await act(async () => { fireEvent.click(buttons[1]) })
+  const fetchDetail = logDetail(view)
+  const text = view.container.textContent
   assert.match(text, /HTTP_ERROR/)
   assert.match(text, /404/)
-  assert.equal(fetchDetail.findAllByType('a').length, 2, 'request and redirect URLs remain separate')
-  assert.equal(buttons[1].props['aria-controls'], fetchDetail.props.id)
-  assert.notEqual(searchDetailId, fetchDetail.props.id)
+  assert.equal(within(fetchDetail).queryAllByRole('link').length, 2, 'request and redirect URLs remain separate')
+  assert.equal(buttons[1].getAttribute('aria-controls'), fetchDetail.id)
+  assert.notEqual(searchDetailId, fetchDetail.id)
 })
 
-test('statistics log details do not offer unavailable session or turn navigation', async (context) => {
+test('statistics log details do not offer unavailable session or turn navigation', async () => {
   globalThis.fetch = async (url) => String(url).includes('/stats')
     ? response({ ok: true, value: { totals: { calls: 1 } } })
     : logResponse([
         { callId: 'with-turn', tool: 'web_fetch', sessionId: 's1', turn: 2, url: 'https://example.test/', ok: true },
         { callId: 'session-only', tool: 'web_fetch', sessionId: 's2', url: 'https://example.test/', ok: true },
       ])
-  const renderer = await mount(React.createElement(statsSlot.component, { t, openTurnPanel() {} }))
-  context.after(() => unmount(renderer))
+  const view = await mount(React.createElement(statsSlot.component, { t, openTurnPanel() {} }))
   await act(async () => {
-    renderer.root.find((node) => node.type === 'button' && node.props.role === 'tab' && node.children.join('') === t('stats.tabLogs')).props.onClick()
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabLogs') }))
   })
-  for (const button of renderer.root.findAll((node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle')) {
-    await act(async () => { button.props.onClick() })
-    const detail = byClass(renderer, 'wsl-log-detail', 'div')
-    assert.equal(detail.findAllByType('button').length, 0, 'read-only detail has no broken navigation actions')
+  for (const button of logRows(view)) {
+    await act(async () => { fireEvent.click(button) })
+    const detail = logDetail(view)
+    assert.equal(within(detail).queryAllByRole('button').length, 0, 'read-only detail has no broken navigation actions')
   }
 })
 
-test('sparse legacy fetch details preserve the HTTP status without an outcome flag', async (context) => {
+test('sparse legacy fetch details preserve the HTTP status without an outcome flag', async () => {
   globalThis.fetch = async () => logResponse([{ callId: 'legacy-http', tool: 'web_fetch', url: 'https://legacy.test/', statusCode: 206 }])
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
-  await act(async () => { byClass(renderer, 'wsl-log-toggle', 'button').props.onClick() })
-  await act(async () => { byClass(renderer, 'wsl-log-row-toggle', 'button').props.onClick() })
-  assert.match(JSON.stringify(renderer.toJSON()), /HTTP 206/)
+  const view = await mount(configElement())
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: t('log.open') })) })
+  await act(async () => { fireEvent.click(logRows(view)[0]) })
+  assert.match(view.container.textContent, /HTTP 206/)
 })
 
-test('filters travel as one normalized query', async (context) => {
+test('filters travel as one normalized query', async () => {
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
     return logResponse([])
   }
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
 
-  const selects = renderer.root.findAll((node) => node.type === 'select')
+  const selects = [view.getByRole('combobox', { name: t('log.filterTool') }), view.getByRole('combobox', { name: t('log.filterStatus') })]
   await act(async () => {
-    selects[0].props.onChange({ target: { value: 'web_fetch' } })
+    fireEvent.change(selects[0], { target: { value: 'web_fetch' } })
   })
   await act(async () => {
-    selects[1].props.onChange({ target: { value: 'failed' } })
+    fireEvent.change(selects[1], { target: { value: 'failed' } })
   })
   const inputByLabel = (label) =>
-    renderer.root.find((node) => node.type === 'input' && node.props['aria-label'] === label)
+    view.getByLabelText(label)
   await act(async () => {
-    inputByLabel(t('log.filterFrom')).props.onChange({ target: { value: '2026-11-01' } })
+    fireEvent.change(inputByLabel(t('log.filterFrom')), { target: { value: '2026-11-01' } })
   })
   await act(async () => {
-    inputByLabel(t('log.filterTo')).props.onChange({ target: { value: '2026-11-20' } })
+    fireEvent.change(inputByLabel(t('log.filterTo')), { target: { value: '2026-11-20' } })
   })
   await act(async () => {
-    inputByLabel(t('log.filterHost')).props.onChange({ target: { value: 'www.Example.com' } })
+    fireEvent.change(inputByLabel(t('log.filterHost')), { target: { value: 'www.Example.com' } })
   })
   await act(async () => {
-    inputByLabel(t('log.filterHost')).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    fireEvent.keyDown(inputByLabel(t('log.filterHost')), { key: 'Enter' })
   })
 
   const lastRequest = new URL(requests.at(-1), 'http://local.test')
@@ -492,22 +477,20 @@ test('filters travel as one normalized query', async (context) => {
   )
 
   assert.equal(
-    renderer.root.findAll((node) => node.props.className === 'wsl-log-export').length,
+    view.container.querySelectorAll('.wsl-log-export').length,
     0,
     'the log tab offers no export affordance',
   )
   assert.equal(
-    renderer.root.findAll((node) => node.props.className === 'wsl-log-filter-actions').length,
+    view.container.querySelectorAll('.wsl-log-filter-actions').length,
     0,
     'no apply/clear bar remains; the toolbar owns those actions',
   )
 
-  const reset = renderer.root.find(
-    (node) => node.type === 'button' && node.children.join('') === t('log.reset'),
-  )
+  const reset = view.getByRole('button', { name: t('log.reset') })
   assert.ok(reset, 'the reset button sits in the toolbar')
   await act(async () => {
-    reset.props.onClick()
+    fireEvent.click(reset)
   })
   const resetRequest = new URL(requests.at(-1), 'http://local.test')
   assert.equal(resetRequest.searchParams.get('tool'), null, 'reset drops the tool filter')
@@ -517,7 +500,7 @@ test('filters travel as one normalized query', async (context) => {
   assert.equal(resetRequest.searchParams.get('host'), null, 'reset drops the domain filter')
 })
 
-test('a day or keyword in the statistics view drills into filtered logs', async (context) => {
+test('a day or keyword in the statistics view drills into filtered logs', async () => {
   const statsFixture = {
     timeZone: 'Asia/Shanghai',
     from: '2026-11-14',
@@ -552,16 +535,13 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
     if (String(url).includes('/stats')) return response({ ok: true, value: statsFixture })
     return logResponse([])
   }
-  const renderer = await mount(React.createElement(statsSlot.component, { t }))
-  context.after(() => unmount(renderer))
+  const view = await mount(React.createElement(statsSlot.component, { t }))
   await act(async () => {})
 
-  const bars = renderer.root.findAll(
-    (node) => node.type === 'button' && node.props.className === 'wss-bar-slot',
-  )
+  const bars = statsFixture.daily.map(({ day }) => view.getByRole('button', { name: t('stats.drillDay', { day }) }))
   assert.equal(bars.length, 2)
   await act(async () => {
-    bars[0].props.onClick()
+    fireEvent.click(bars[0])
   })
   const dayRequest = new URL(
     requests.filter((url) => url.includes('/logs')).at(-1),
@@ -571,16 +551,17 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
   assert.equal(dayRequest.searchParams.get('to'), '2026-11-14')
   assert.equal(dayRequest.searchParams.get('tool'), null, 'drill-down starts from a clean filter set')
   assert.equal(
-    renderer.root.findAll((node) => node.props?.['aria-label'] === t('stats.rangeGroup')).length,
+    view.queryAllByLabelText(t('stats.rangeGroup')).length,
     0,
     'the log tab hides the range selector, which never scopes the list',
   )
 
-  const keywordDrill = renderer.root.find(
-    (node) => node.type === 'button' && node.props.className === 'wss-keyword-logs',
-  )
   await act(async () => {
-    keywordDrill.props.onClick()
+    fireEvent.click(view.getByRole('tab', { name: t('stats.keywordsTitle') }))
+  })
+  const keywordDrill = view.getByRole('button', { name: t('stats.drillKeyword', { text: 'dsh 插件开发' }) })
+  await act(async () => {
+    fireEvent.click(keywordDrill)
   })
   const keywordRequest = new URL(
     requests.filter((url) => url.includes('/logs')).at(-1),
@@ -590,7 +571,7 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
   assert.equal(keywordRequest.searchParams.get('from'), null, 'a keyword drill replaces the day filter')
 })
 
-test('same-origin requests rely on host authentication without a plugin header', async (context) => {
+test('same-origin requests rely on host authentication without a plugin header', async () => {
   const requests = []
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options })
@@ -598,21 +579,18 @@ test('same-origin requests rely on host authentication without a plugin header',
     if (url.includes('/stats')) return response({ ok: true, value: {} })
     return response({ ok: true, value: { sources: [], truncated: false } })
   }
-  const renderers = []
-  context.after(async () => {
-    for (const renderer of renderers) await unmount(renderer)
-  })
-  renderers.push(await mount(configElement()))
+  const views = []
+  views.push(await mount(configElement()))
   await act(async () => {
-    byClass(renderers[0], 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(views[0].getByRole('button', { name: t('log.open') }))
   })
-  renderers.push(await mount(React.createElement(statsSlot.component, { t })))
-  renderers.push(await mount(React.createElement(quickSlot.component, { t, sessionId: 'behavior-headers' })))
+  views.push(await mount(React.createElement(statsSlot.component, { t })))
+  views.push(await mount(React.createElement(quickSlot.component, { t, sessionId: 'behavior-headers' })))
   await act(async () => {
-    byClass(renderers[2], 'wsq-input', 'input').props.onChange({ target: { value: 'query' } })
+    fireEvent.change(views[2].getByRole('searchbox', { name: t('quick.inputLabel') }), { target: { value: 'query' } })
   })
   await act(async () => {
-    byClass(renderers[2], 'wsq-form', 'form').props.onSubmit({ preventDefault() {} })
+    fireEvent.click(views[2].getByRole('button', { name: t('quick.search'), exact: true }))
   })
 
   assert.equal(requests.length, 3)
@@ -626,7 +604,7 @@ test('same-origin requests rely on host authentication without a plugin header',
   }
 })
 
-test('only failed log rows carry a visible outcome badge', async (context) => {
+test('only failed log rows carry a visible outcome badge', async () => {
   const records = [
     { callId: 'ok-1', tool: 'web_search', ok: true, ts: '2026-01-01T00:00:01Z', queries: ['dsh'] },
     {
@@ -639,29 +617,21 @@ test('only failed log rows carry a visible outcome badge', async (context) => {
     },
   ]
   globalThis.fetch = async () => logResponse(records)
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
 
-  const badges = renderer.root.findAll(
-    (node) =>
-      node.type === 'span' &&
-      typeof node.props.className === 'string' &&
-      node.props.className.startsWith('wsl-log-status'),
-  )
+  const badges = view.container.querySelectorAll('span.wsl-log-status')
   assert.equal(badges.length, 1, 'successful rows render no visible outcome badge')
-  assert.equal(badges[0].props.className, 'wsl-log-status wsl-log-status-err')
+  assert.equal(badges[0].className, 'wsl-log-status wsl-log-status-err')
 
   // The outcome still reaches assistive tech: the success row keeps sr-only text.
-  const silentOk = renderer.root.findAll(
-    (node) => node.type === 'span' && node.props.className === 'wsl-sr' && node.children.join('') === t('log.ok'),
-  )
+  const silentOk = view.getAllByText(t('log.ok'), { selector: 'span.wsl-sr', exact: true })
   assert.equal(silentOk.length, 1, 'the success outcome stays available to screen readers')
 })
 
-test('the fetch scope note sits behind a question-mark disclosure', async (context) => {
+test('the fetch scope note sits behind a question-mark disclosure', async () => {
   const statsFixture = {
     timeZone: 'Asia/Shanghai',
     from: '2026-11-14',
@@ -689,81 +659,70 @@ test('the fetch scope note sits behind a question-mark disclosure', async (conte
   }
   globalThis.fetch = async (url) =>
     String(url).includes('/stats') ? response({ ok: true, value: statsFixture }) : logResponse([])
-  const renderer = await mount(React.createElement(statsSlot.component, { t }))
-  context.after(() => unmount(renderer))
+  const view = await mount(React.createElement(statsSlot.component, { t }))
   await act(async () => {})
 
-  const fetchTab = renderer.root.find(
-    (node) =>
-      node.type === 'button' &&
-      node.props.role === 'tab' &&
-      node.children.join('') === t('stats.tabFetch'),
-  )
+  const fetchTab = view.getByRole('tab', { name: t('stats.tabFetch') })
   await act(async () => {
-    fetchTab.props.onClick()
+    fireEvent.click(fetchTab)
   })
 
-  const info = () => byClass(renderer, 'wss-info', 'button')
+  const info = () => view.getByRole('button', { name: t('stats.fetchDescToggle') })
   const scopeNote = () =>
-    renderer.root.find(
-      (node) => node.type === 'p' && node.props.id === info().props['aria-controls'],
-    )
-  assert.equal(info().props['aria-expanded'], 'false')
-  assert.equal(scopeNote().props.hidden, true, 'the scope note starts hidden')
+    document.getElementById(info().getAttribute('aria-controls'))
+  assert.equal(info().getAttribute('aria-expanded'), 'false')
+  assert.equal(scopeNote().hidden, true, 'the scope note starts hidden')
 
   await act(async () => {
-    info().props.onClick()
+    fireEvent.click(info())
   })
-  assert.equal(info().props['aria-expanded'], 'true')
-  assert.equal(scopeNote().props.hidden, false, 'pressing the question mark reveals the scope note')
+  assert.equal(info().getAttribute('aria-expanded'), 'true')
+  assert.equal(scopeNote().hidden, false, 'pressing the question mark reveals the scope note')
 
   await act(async () => {
-    info().props.onClick()
+    fireEvent.click(info())
   })
-  assert.equal(info().props['aria-expanded'], 'false')
-  assert.equal(scopeNote().props.hidden, true, 'pressing again collapses it')
+  assert.equal(info().getAttribute('aria-expanded'), 'false')
+  assert.equal(scopeNote().hidden, true, 'pressing again collapses it')
 
-  const values = renderer.root
-    .findAll((node) => node.type === 'strong' && node.props.className === 'wss-metric-value')
-    .map((node) => node.children.join(''))
+  const values = Array.from(view.container.querySelectorAll('strong.wss-metric-value'), (node) => node.textContent)
   assert.ok(values.includes('1（25%）'), 'the failure rate is parenthesised inside the failure value')
 })
 
-test('the log search waits for a typing pause and never leaks an IME composition', async (context) => {
+test('the log search waits for a typing pause and never leaks an IME composition', async () => {
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
     return logResponse([])
   }
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
   assert.equal(requests.length, 1)
 
-  const input = () => byClass(renderer, 'wsl-log-search-input', 'input')
+  const input = () => view.getByRole('searchbox', { name: t('log.searchLabel') })
   await act(async () => {
-    input().props.onChange({ target: { value: 'cha' } })
+    fireEvent.change(input(), { target: { value: 'cha' } })
   })
   assert.equal(requests.length, 1, 'typing alone does not fetch')
-  assert.equal(input().props.value, 'cha', 'the draft renders immediately')
+  assert.equal(input().value, 'cha', 'the draft renders immediately')
 
   // A live composition keeps the draft local no matter how long the pause is.
   await act(async () => {
-    input().props.onCompositionStart()
+    fireEvent.compositionStart(input())
   })
   await act(async () => {
-    input().props.onChange({ target: { value: 'chajian' } })
+    fireEvent.change(input(), { target: { value: 'chajian' } })
   })
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 400))
   })
   assert.equal(requests.length, 1, 'a composition never reaches the host')
-  assert.equal(input().props.value, 'chajian', 'the composing text stays visible')
+  assert.equal(input().value, 'chajian', 'the composing text stays visible')
 
   await act(async () => {
-    input().props.onCompositionEnd()
+    fireEvent.compositionEnd(input())
   })
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 400))
@@ -776,7 +735,7 @@ test('the log search waits for a typing pause and never leaks an IME composition
   )
 })
 
-test('log rows group by local day and expand from the row itself', async (context) => {
+test('log rows group by local day and expand from the row itself', async () => {
   const records = [
     { callId: 'a', tool: 'web_fetch', url: 'https://a.test/', ok: true, ts: '2026-11-27T02:00:00Z' },
     {
@@ -790,77 +749,65 @@ test('log rows group by local day and expand from the row itself', async (contex
     { callId: 'c', tool: 'web_fetch', url: 'https://c.test/', ok: true, ts: '2026-11-26T04:00:00Z' },
   ]
   globalThis.fetch = async () => logResponse(records)
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
 
   const localDays = new Set(records.map((record) => new Date(record.ts).toDateString()))
-  const dayHeaders = renderer.root.findAll(
-    (node) => node.type === 'h3' && node.props.className === 'wsl-log-day',
-  )
+  const dayHeaders = view.getAllByRole('heading', { level: 3 }).filter((node) => node.classList.contains('wsl-log-day'))
   assert.equal(dayHeaders.length, localDays.size, 'one sticky header per local day')
 
-  const reads = renderer.root.findAll(
-    (node) => node.type === 'span' && node.props.className === 'wsl-log-time',
-  )
+  const reads = view.container.querySelectorAll('span.wsl-log-time')
   assert.ok(reads.length > 0)
   for (const node of reads) {
-    assert.match(node.children.join(''), /^\d{1,2}:\d{2}:\d{2}$/, 'the row keeps only the clock time')
-    assert.match(node.props.title, /\d{4}/, 'the full timestamp stays in the title')
+    assert.match(node.textContent, /^\d{1,2}:\d{2}:\d{2}$/, 'the row keeps only the clock time')
+    assert.match(node.title, /\d{4}/, 'the full timestamp stays in the title')
   }
 
   const toggles = () =>
-    renderer.root.findAll(
-      (node) => node.type === 'button' && node.props.className === 'wsl-log-row-toggle',
-    )
+    logRows(view)
   assert.equal(toggles().length, 3, 'the row head is the toggle, with no per-row label')
-  assert.equal(toggles()[0].props['aria-expanded'], 'false')
+  assert.equal(toggles()[0].getAttribute('aria-expanded'), 'false')
   assert.equal(
-    renderer.root.findAll((node) => node.props.className === 'wsl-log-detail').length,
+    view.container.querySelectorAll('.wsl-log-detail').length,
     0,
     'details start collapsed',
   )
   await act(async () => {
-    toggles()[0].props.onClick()
+    fireEvent.click(toggles()[0])
   })
-  assert.equal(toggles()[0].props['aria-expanded'], 'true')
+  assert.equal(toggles()[0].getAttribute('aria-expanded'), 'true')
   assert.equal(
-    renderer.root.findAll((node) => node.props.className === 'wsl-log-detail').length,
+    view.container.querySelectorAll('.wsl-log-detail').length,
     1,
   )
 
-  const failedRows = renderer.root.findAll(
-    (node) => node.props.className === 'wsl-log-row' && node.props['data-failed'] === 'true',
-  )
+  const failedRows = view.container.querySelectorAll('.wsl-log-row[data-failed="true"]')
   assert.equal(failedRows.length, 1, 'only the failed record is tinted')
 })
 
-test('the search button commits a pending edit immediately', async (context) => {
+test('the search button commits a pending edit immediately', async () => {
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
     return logResponse([])
   }
-  const renderer = await mount(configElement())
-  context.after(() => unmount(renderer))
+  const view = await mount(configElement())
   await act(async () => {
-    byClass(renderer, 'wsl-log-toggle', 'button').props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
   })
   assert.equal(requests.length, 1)
 
   await act(async () => {
-    byClass(renderer, 'wsl-log-search-input', 'input').props.onChange({
+    fireEvent.change(view.getByRole('searchbox', { name: t('log.searchLabel') }), {
       target: { value: '插件' },
     })
   })
   assert.equal(requests.length, 1, 'the debounce has not fired yet')
 
   await act(async () => {
-    renderer.root
-      .find((node) => node.type === 'button' && node.children.join('') === t('log.search'))
-      .props.onClick()
+    fireEvent.click(view.getByRole('button', { name: t('log.search'), exact: true }))
   })
   assert.equal(requests.length, 2, 'pressing search bypasses the debounce')
   assert.equal(
@@ -868,14 +815,13 @@ test('the search button commits a pending edit immediately', async (context) => 
     '插件',
   )
 })
-test('a manual refresh is one-shot and never sticks to later requests', async (context) => {
+test('a manual refresh is one-shot and never sticks to later requests', async () => {
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
     return response({ ok: true, value: {} })
   }
-  const renderer = await mount(React.createElement(statsSlot.component, { t }))
-  context.after(() => unmount(renderer))
+  const view = await mount(React.createElement(statsSlot.component, { t }))
   await act(async () => {})
 
   const statsQueries = () =>
@@ -887,14 +833,9 @@ test('a manual refresh is one-shot and never sticks to later requests', async (c
     'the first load reads through the host cache',
   )
 
-  const refresh = renderer.root.find(
-    (node) =>
-      node.type === 'button' &&
-      node.props.className === 'wss-refresh' &&
-      node.children.join('') === t('stats.refresh'),
-  )
+  const refresh = view.getByRole('button', { name: t('stats.refresh') })
   await act(async () => {
-    refresh.props.onClick()
+    fireEvent.click(refresh)
   })
   assert.equal(
     statsQueries().at(-1).searchParams.get('refresh'),
@@ -902,14 +843,9 @@ test('a manual refresh is one-shot and never sticks to later requests', async (c
     'the refresh button bypasses the host cache',
   )
 
-  const range = renderer.root.find(
-    (node) =>
-      node.type === 'button' &&
-      node.props.className === 'wss-seg-btn' &&
-      node.children.join('') === t('stats.range', { count: 7 }),
-  )
+  const range = view.getByRole('radio', { name: t('stats.range', { count: 7 }), exact: true })
   await act(async () => {
-    range.props.onClick()
+    fireEvent.click(range)
   })
   const afterRange = statsQueries().at(-1)
   assert.equal(afterRange.searchParams.get('days'), '7')
