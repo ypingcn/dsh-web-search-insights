@@ -26,3 +26,6 @@ Thumbs.db
 
 # CodeGraph local index (database, daemon state, logs)
 .codegraph/
+
+# Local browser profile and one-time GUI token used by scripts/shoot.mjs
+.browser/
