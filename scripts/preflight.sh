@@ -61,6 +61,25 @@ confirm() {
 
 repo_clean() { [[ -z "$(git status --porcelain 2>/dev/null)" ]]; }
 
+# Next version `npm version <kind>` would produce from package.json, so the
+# prompt can show the real numbers instead of a fixed example. A prerelease
+# (`0.4.0-rc.1`) bumps to its release for patch, matching npm's behaviour.
+next_version() {
+  node -e '
+    const raw = require("./package.json").version
+    const [core, pre] = raw.split("-")
+    const parts = core.split(".").map(Number)
+    if (process.argv[1] === "patch") {
+      if (pre) process.stdout.write(core)
+      else { parts[2] += 1; process.stdout.write(parts.join(".")) }
+    } else {
+      parts[1] += 1
+      parts[2] = 0
+      process.stdout.write(parts.join("."))
+    }
+  ' "$1"
+}
+
 read_version
 
 step "1/8 环境与待发布信息"
@@ -90,8 +109,8 @@ elif ! repo_clean; then
   note "可以在下面几步提交改动后重新运行本脚本"
 else
   echo "是否需要升级版本号？"
-  echo "  1) patch（升补丁位，例如 0.1.0 → 0.1.1）"
-  echo "  2) minor（升次版本位，补丁归零，例如 0.1.0 → 0.2.0）"
+  echo "  1) patch（升补丁位，例如 $VERSION → $(next_version patch)）"
+  echo "  2) minor（升次版本位，补丁归零，例如 $VERSION → $(next_version minor)）"
   echo "  3) 跳过（保持 $VERSION）"
   read -r -p "选择 [1/2/3]（默认 3）：" BUMP
   BUMP="${BUMP:-3}"
