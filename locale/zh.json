@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "搜索溯源 (@ypingcn/dsh-web-search-insights)",
-    "description": "记录每次 web_search 的关键词与返回来源、每次 web_fetch 的页面与 HTTP 结果，统计每轮、每会话的引用与抓取情况，并提供回答末尾入口与右侧栏面板。"
+    "description": "想知道 Agent 刚才查了什么、引用了哪些网页？它把每次 web_search 与 web_fetch 记进本地日志，回答末尾与侧栏可回看；「搜索统计」页再按天给出搜索次数、关键词分布与词云、抓取成功率、引用质量漏斗，并能下钻到原始日志。"
   }
 }
