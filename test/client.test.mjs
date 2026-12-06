@@ -908,7 +908,7 @@ assert.match(configText, /~\/\.dsh\/logs/, 'the directory falls back to the sche
 assert.match(configText, /wsi-directory/)
 assert.doesNotMatch(configText, /wsi-file/, 'the legacy path is not rendered')
 assert.match(configText, /记录失败调用/)
-assert.match(configText, /快速搜索页面/)
+assert.match(configText, /快速搜索视图/)
 assert.match(configText, /搜索统计面板/)
 assert.match(configText, /纯抓取轮次显示入口/)
 assert.doesNotMatch(configText, /观察工具/, 'the ineffective tools setting is gone')
