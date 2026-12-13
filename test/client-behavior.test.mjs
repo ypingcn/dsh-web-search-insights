@@ -1049,3 +1049,137 @@ test('the session panel search section follows projection updates', async () => 
   assert.deepEqual(cellsOf(rows[1]), ['2', '7', '1', '0'])
   assert.deepEqual(cellsOf(rows[2]), ['3', '9', '2', '0'])
 })
+
+test('session-mode turn cards collapse from a header toggle', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  assert.ok(pane, 'the search pane must be registered')
+
+  const turn = (queries) => ({
+    searchCalls: 1,
+    returned: 2,
+    cited: 1,
+    local: 1,
+    occurrences: 1,
+    queries,
+    sourceCount: 1,
+    fetchCount: 0,
+    fetches: [],
+    sources: [{ url: 'https://a.test/x', title: 'A', cited: true, rerankScore: 2 }],
+  })
+  const data = {
+    v: 1,
+    session: { searches: 2, returned: 4, cited: 2, occurrences: 2, fetched: 0, fetchFailed: 0 },
+    turns: { 1: turn(['alpha']), 2: turn(['beta']) },
+  }
+  function Harness({ value }) {
+    return React.createElement(pane.component, {
+      useProjection: () => value,
+      useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+      t,
+    })
+  }
+
+  const view = await mount(React.createElement(Harness, { value: data }))
+  const card = view.container.querySelector('.wsl-card')
+  const body = card.querySelector('.wsl-card-body')
+  assert.ok(body, 'the card body is a separate region')
+  assert.equal(body.hidden, false, 'cards start expanded')
+
+  await act(async () => {
+    fireEvent.click(within(card).getByRole('button', { name: t('panel.collapseTurn') }))
+  })
+  assert.equal(body.hidden, true, 'the toggle hides the card body')
+  assert.equal(
+    within(card).getByRole('button', { name: t('panel.expandTurn') }).getAttribute('aria-expanded'),
+    'false',
+  )
+
+  await act(async () => {
+    fireEvent.click(within(card).getByRole('button', { name: t('panel.expandTurn') }))
+  })
+  assert.equal(body.hidden, false, 'the toggle restores the card body')
+
+  const lead = card.querySelector('.wsl-card-head-lead')
+  assert.ok(lead, 'the title area is a collapse target')
+  await act(async () => {
+    fireEvent.click(lead)
+  })
+  assert.equal(body.hidden, true, 'clicking the title area also collapses the card')
+  await act(async () => {
+    fireEvent.keyDown(lead, { key: 'Enter' })
+  })
+  assert.equal(body.hidden, false, 'the title area responds to Enter')
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('panel.turnMode'), exact: true }))
+  })
+  assert.equal(
+    view.queryByRole('button', { name: t('panel.collapseTurn') }),
+    null,
+    'the single-turn view needs no collapse control',
+  )
+})
+
+test('the session view can reveal turns without network activity', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  assert.ok(pane, 'the search pane must be registered')
+
+  const data = {
+    v: 1,
+    session: { searches: 1, returned: 2, cited: 1, occurrences: 1, fetched: 0, fetchFailed: 0 },
+    turns: {
+      1: {
+        searchCalls: 1,
+        returned: 2,
+        cited: 1,
+        local: 1,
+        occurrences: 1,
+        queries: ['alpha'],
+        sourceCount: 1,
+        fetchCount: 0,
+        fetches: [],
+        sources: [{ url: 'https://a.test/x', title: 'A', cited: true }],
+      },
+    },
+  }
+  function Harness({ value }) {
+    return React.createElement(pane.component, {
+      useProjection: () => value,
+      useSessionTurns: () => [3, 2, 1],
+      useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+      t,
+    })
+  }
+
+  const view = await mount(React.createElement(Harness, { value: data }))
+  assert.equal(view.queryAllByText(t('panel.noNetworkRecord')).length, 0, 'gaps stay hidden by default')
+
+  const toggle = view.getByRole('button', { name: t('panel.allTurns'), exact: true })
+  await act(async () => {
+    fireEvent.click(toggle)
+  })
+  assert.equal(
+    view.getAllByText(t('panel.noNetworkRecord')).length,
+    2,
+    'missing turns fill in as placeholders',
+  )
+  assert.ok(view.container.querySelector('[data-turn="3"].wsl-card-missing'))
+  assert.ok(view.container.querySelector('[data-turn="2"].wsl-card-missing'))
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('panel.allTurns'), exact: true }))
+  })
+  assert.equal(
+    view.queryAllByText(t('panel.noNetworkRecord')).length,
+    0,
+    'turning the switch off returns to the sparse view',
+  )
+})

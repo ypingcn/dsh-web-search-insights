@@ -1257,6 +1257,80 @@ assert.match(panelText, /"aria-pressed":"false"/, 'an explicit turn navigation s
 assert.match(panelText, /搜索 1 次 · 返回 2 条 · 引用 2 个 · 抓取 2 个/, 'the live strip summarizes the newest turn')
 assert.match(panelText, /"className":"wsl-live-query"/, 'the newest keyword is shown next to the turn number')
 assert.doesNotMatch(panelText, /"children":\["按域名分组"\]/)
+assert.doesNotMatch(panelText, /wsl-stats-label/, 'the icon counters stay label-free; the tooltip carries the summary')
+
+// A citation-only turn has no local search rows: it collapses to one line
+// instead of an empty card, and the idle live strip can disappear.
+const citationOnlySession = {
+  v: 1,
+  session: { searches: 2, returned: 3, cited: 2, occurrences: 2, fetched: 0, fetchFailed: 0 },
+  latestTurn: 2,
+  turns: {
+    2: {
+      searchCalls: 0,
+      returned: 0,
+      cited: 1,
+      local: 0,
+      occurrences: 1,
+      queries: [],
+      sourceCount: 0,
+      fetchCount: 0,
+      fetches: [],
+      sources: [],
+    },
+  },
+}
+const compactPanel = pane.component({
+  useProjection: () => citationOnlySession,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+const compactText = JSON.stringify(compactPanel)
+assert.match(compactText, /wsl-card wsl-card-compact/, 'a citation-only turn collapses to a compact row')
+assert.match(compactText, /引用 1 条（来自之前的搜索）/, 'the compact row explains where the citation came from')
+assert.doesNotMatch(compactText, /0 次搜索/, 'the compact row does not claim a zero search count')
+
+const idlePanel = pane.component({
+  sessionId: 'session-1',
+  useProjection: () => fixture,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  useSessionStatus: (selector) => selector(new Map([['session-1', { running: false }]])),
+  t,
+})
+const idleText = JSON.stringify(idlePanel)
+assert.match(idleText, /最新/, 'an idle session labels the strip as latest')
+assert.doesNotMatch(idleText, /跟随最新/, 'the follow control only renders while the session runs')
+const idleEmptyPanel = pane.component({
+  sessionId: 'session-1',
+  useProjection: () => citationOnlySession,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  useSessionStatus: (selector) => selector(new Map([['session-1', { running: false }]])),
+  t,
+})
+assert.doesNotMatch(JSON.stringify(idleEmptyPanel), /"className":"wsl-live"/, 'an idle strip without metrics hides entirely')
+
+const noFetchSession = {
+  ...fixture,
+  session: { ...fixture.session, fetched: 0, fetchFailed: 0 },
+  turns: {
+    1: { ...fixture.turns[1], fetchCount: 0, fetches: [], failedFetchCount: 0, failedFetches: [] },
+  },
+}
+const noFetchPanel = pane.component({
+  useProjection: () => noFetchSession,
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+const noFetchFilter = elementsOfType(noFetchPanel, 'button').find(
+  (button) => button.children[0] === '已抓取',
+)
+assert.ok(noFetchFilter, 'the fetched filter still renders')
+assert.equal(noFetchFilter.props.disabled, true, 'the fetched filter disables when the session has no fetches')
+assert.match(noFetchFilter.props.title, /还没有抓取记录/, 'the disabled filter explains why')
+const fetchFilter = elementsOfType(panelElement, 'button').find(
+  (button) => button.children[0] === '已抓取',
+)
+assert.notEqual(fetchFilter.props.disabled, true, 'a session with fetches keeps the filter enabled')
 
 // A fetch-only turn keeps a card: fetch count replaces the zero-search label
 // and the empty citation statistics stay out of the header.
@@ -1444,16 +1518,164 @@ assert.deepEqual(
 )
 fakeSessions.binding = () => undefined
 
+// v0.3 Session-row surfaces: unread citation badge, hover line, and the
+// parent's cross-session rollup over child summaries.
+const badgeSlot = registrations.find(
+  (entry) =>
+    entry.options.name === 'sidebar.session.row.trailing' &&
+    entry.options.id === 'dsh-web-search-insights',
+)
+assert.ok(badgeSlot, 'the unread citation badge must be registered')
+const badgeSessions = (selector) =>
+  selector({
+    byId: { 'session-1': { id: 'session-1', displayTitle: 'Session 1' } },
+    projectionsBySession: {
+      'session-1': { values: { webSearchInsights: fixture } },
+    },
+  })
+const badge = badgeSlot.component({
+  sessionId: 'session-1',
+  useSessionStatus: (selector) => selector(new Map([['session-1', { completionUnread: true }]])),
+  useSessions: badgeSessions,
+  t,
+})
+assert.match(JSON.stringify(badge), /最近一轮联网引用 2 条（2 条来源）/, 'the unread badge names the citation count')
+const readBadge = badgeSlot.component({
+  sessionId: 'session-1',
+  useSessionStatus: (selector) => selector(new Map([['session-1', { completionUnread: false }]])),
+  useSessions: badgeSessions,
+  t,
+})
+assert.equal(readBadge, null, 'a read Session shows no badge')
+const uncitedBadge = badgeSlot.component({
+  sessionId: 'session-1',
+  useSessionStatus: (selector) => selector(new Map([['session-1', { completionUnread: true }]])),
+  useSessions: (selector) =>
+    selector({
+      byId: { 'session-1': { id: 'session-1', displayTitle: 'Session 1' } },
+      projectionsBySession: {
+        'session-1': {
+          values: {
+            webSearchInsights: {
+              ...fixture,
+              turns: { 1: { ...fixture.turns[1], cited: 0 } },
+            },
+          },
+        },
+      },
+    }),
+  t,
+})
+assert.equal(uncitedBadge, null, 'an unread turn without citations shows no badge')
+
+const hoverSlot = registrations.find(
+  (entry) =>
+    entry.options.name === 'sidebar.session.row.hover' &&
+    entry.options.id === 'dsh-web-search-insights',
+)
+assert.ok(hoverSlot, 'the Session-row hover line must be registered')
+const hover = hoverSlot.component({ sessionId: 'session-1', useSessions: badgeSessions, t })
+assert.match(JSON.stringify(hover), /最近一轮联网：引用 2 条 · 2 条来源/)
+
+const childFixture = {
+  v: 1,
+  session: { searches: 3, returned: 6, cited: 1, occurrences: 1, fetched: 1, fetchFailed: 0 },
+  latestTurn: 2,
+  turns: {
+    2: {
+      searchCalls: 3,
+      returned: 6,
+      cited: 1,
+      local: 1,
+      occurrences: 1,
+      queries: ['child'],
+      sourceCount: 6,
+      fetchCount: 1,
+      fetches: [{ url: 'https://child.test/a', statusCode: 200 }],
+      sources: [],
+    },
+  },
+}
+const childList = {
+  byId: {
+    'session-1': { id: 'session-1', displayTitle: 'Parent' },
+    'child-1': { id: 'child-1', parentId: 'session-1', displayTitle: '子任务', running: true },
+  },
+  projectionsBySession: {
+    'session-1': { values: { webSearchInsights: fixture } },
+    'child-1': { values: { webSearchInsights: childFixture } },
+  },
+}
+let openedChild
+const crossSection = asideSection.component({
+  useProjection: () => fixture,
+  useSessions: (selector) => selector(childList),
+  sessionId: 'session-1',
+  openSession: (id) => {
+    openedChild = id
+  },
+  t,
+})
+const crossText = JSON.stringify(crossSection)
+assert.match(crossText, /子会话/, 'the rollup adds a child row')
+assert.match(crossText, /关联会话 1/, 'the related-session toggle counts children')
+const crossRows = findNode(crossSection, 'wsi-aside-table').children.filter(
+  (child) => child !== null && String(child.props?.className).includes('wsi-aside-trow'),
+)
+assert.equal(crossRows.length, 4, 'the table keeps header, turn, session, and child rows')
+const relatedCells = crossRows[3].children
+  .filter((cell) => cell !== null && cell.props?.role === 'cell')
+  .map((cell) => cell.children.join(''))
+assert.deepEqual(relatedCells, ['3', '6', '1', '1'], 'the child row sums the child session totals')
+
+stateOverrides.set(false, true)
+const expandedCross = asideSection.component({
+  useProjection: () => fixture,
+  useSessions: (selector) => selector(childList),
+  sessionId: 'session-1',
+  openSession: (id) => {
+    openedChild = id
+  },
+  t,
+})
+stateOverrides.delete(false)
+const childItem = findNode(expandedCross, 'wsi-aside-related-item')
+assert.ok(childItem, 'expanding the rollup lists the child session')
+childItem.props.onClick()
+assert.equal(openedChild, 'child-1', 'clicking a child opens that Session')
+
 const statusCell = findNode(panelElement, 'wsl-source-status')
 assert.ok(
   elementsOfType(statusCell, 'span').some((node) => node.props?.className === 'wsl-sr'),
   'source status cells expose a screen-reader label',
 )
 assert.deepEqual(
-  toolbarNode.children.map((child) => child.props?.className),
+  toolbarNode.children.filter((child) => child !== null).map((child) => child.props?.className),
   ['wsl-search', 'wsl-seg wsl-scope', 'wsl-seg wsl-filter', 'wsl-icon-toggle'],
   'keyword search, scope track, filter track and grouping toggle are separate toolbar children',
 )
+
+// The session view adds the all-turns switch and fills gaps with placeholders.
+const sessionViewPanel = pane.component({
+  useProjection: () => fixture,
+  useSessionTurns: () => [3, 2, 1],
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+assert.ok(findNode(sessionViewPanel, 'wsl-all-turns'), 'session mode exposes the all-turns switch')
+stateOverrides.set(false, true)
+const allTurnsPanel = pane.component({
+  useProjection: () => fixture,
+  useSessionTurns: () => [3, 2, 1],
+  useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+  t,
+})
+stateOverrides.delete(false)
+const allTurnsText = JSON.stringify(allTurnsPanel)
+assert.match(allTurnsText, /"className":"wsl-card wsl-card-compact wsl-card-missing"/, 'missing turns render as placeholders')
+assert.match(allTurnsText, /无联网记录/, 'the placeholder explains the gap')
+assert.match(allTurnsText, /"data-turn":3/, 'the newest gap is rendered')
+assert.match(allTurnsText, /"data-turn":2/, 'the older gap is rendered')
 
 // Keyword folding keeps two rendered rows: the measured cutoff decides how
 // many chips stay, and "+N" follows the last visible chip on the same row.
