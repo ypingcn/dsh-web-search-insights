@@ -176,6 +176,14 @@ const fakeConfigForms = {
     return register(new Set(['web-search-insights']))
   },
 }
+const panelActivities = []
+const fakeSessions = {
+  binding: () => undefined,
+  list: {
+    getSnapshot: () => ({ byId: {} }),
+    subscribe: () => () => {},
+  },
+}
 const fakeCtx = {
   effect(fn) {
     return fn()
@@ -183,6 +191,13 @@ const fakeCtx = {
   inject(_services, factory) {
     const child = {
       configForms: fakeConfigForms,
+      sessions: fakeSessions,
+      sessionPanelActivities: {
+        register(activity) {
+          panelActivities.push(activity)
+          return () => {}
+        },
+      },
       effect: (fn) => fn(),
     }
     factory(child)
@@ -1367,6 +1382,67 @@ assert.equal(
   null,
   'a session without networked turns hides the section',
 )
+
+// The v0.3 session panel activity appears only while the current turn is
+// running and has a network row; the completed view stays in the section.
+const searchActivity = panelActivities.find((activity) => activity.id === 'dsh-web-search-activity')
+assert.ok(searchActivity, 'the session panel search activity must be registered')
+assert.equal(searchActivity.order, 250)
+assert.equal(searchActivity.title(), '联网搜索')
+assert.ok(
+  registrations.some(
+    (entry) =>
+      entry.options.name === 'conversation.session.panel.activity.icon' &&
+      entry.options.key === 'dsh-web-search-activity',
+  ),
+  'the activity contributes its toggle icon',
+)
+const activityFace = {
+  getSnapshot: () => fixture,
+  subscribe: () => () => {},
+}
+const activityBinding = {
+  session: {
+    getSnapshot: () => ({ running: true }),
+    eventSource: {
+      getSnapshot: () => ({ entries: [{ event: { type: 'turn/start', data: { turn: 1 } } }] }),
+    },
+    projections: { faceOf: () => activityFace },
+  },
+}
+fakeSessions.binding = () => activityBinding
+const liveItems = searchActivity.observe('session-1').getSnapshot()
+assert.equal(liveItems.length, 1)
+assert.equal(liveItems[0].status, 'running')
+assert.match(liveItems[0].text, /第 1 轮/)
+assert.match(liveItems[0].text, /2 条来源/)
+assert.match(liveItems[0].text, /引用 2/)
+liveItems[0].action.onClick()
+assert.deepEqual(
+  opened,
+  { kind: 'web-search-insights', options: { params: { sessionId: 'session-1', turn: 1 } } },
+  'the activity row opens the search panel at that turn',
+)
+fakeSessions.binding = () => ({
+  ...activityBinding,
+  session: { ...activityBinding.session, getSnapshot: () => ({ running: false }) },
+})
+assert.deepEqual(searchActivity.observe('session-1').getSnapshot(), [], 'idle sessions hide the activity')
+fakeSessions.binding = () => ({
+  ...activityBinding,
+  session: {
+    ...activityBinding.session,
+    eventSource: {
+      getSnapshot: () => ({ entries: [{ event: { type: 'turn/start', data: { turn: 2 } } }] }),
+    },
+  },
+})
+assert.deepEqual(
+  searchActivity.observe('session-1').getSnapshot(),
+  [],
+  'a running turn without its own search row hides the activity',
+)
+fakeSessions.binding = () => undefined
 
 const statusCell = findNode(panelElement, 'wsl-source-status')
 assert.ok(
