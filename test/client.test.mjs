@@ -1229,7 +1229,7 @@ assert.match(panelText, /本轮回答引用 2 个来源，其中 1 个来自本�
 assert.match(panelText, /已引用/)
 assert.match(panelText, /未引用/)
 assert.match(panelText, /可能看过/)
-assert.match(panelText, /wsl-source-status/)
+assert.match(panelText, /wsl-source-badge/)
 assert.match(panelText, /已引用/)
 assert.match(panelText, /"@"/)
 assert.match(panelText, /主动抓取的页面/)
@@ -1254,7 +1254,17 @@ assert.match(panelText, /"aria-live":"polite"/, 'panel state changes are announc
 assert.match(panelText, /"className":"wsl-live"/, 'a fixed live strip sits above the scrolling body')
 assert.match(panelText, /跟随最新/, 'the live strip offers the follow control')
 assert.match(panelText, /"aria-pressed":"false"/, 'an explicit turn navigation starts with following off')
-assert.match(panelText, /搜索 1 次 · 返回 2 条 · 引用 2 个 · 抓取 2 个/, 'the live strip summarizes the newest turn')
+const liveMetricsNode = elementsOfType(panelElement, 'div').find(
+  (node) => node.props?.className === 'wsl-live-metrics',
+)
+assert.ok(liveMetricsNode, 'the live strip renders metric icons')
+assert.deepEqual(
+  elementsOfType(liveMetricsNode, 'span')
+    .filter((node) => node.props?.className === 'wsl-stat-count')
+    .map((node) => node.children.join('')),
+  ['1', '2', '2', '2'],
+  'the live strip shows search, source, citation and fetch counts as icons',
+)
 assert.match(panelText, /"className":"wsl-live-query"/, 'the newest keyword is shown next to the turn number')
 assert.doesNotMatch(panelText, /"children":\["按域名分组"\]/)
 assert.doesNotMatch(panelText, /wsl-stats-label/, 'the icon counters stay label-free; the tooltip carries the summary')
@@ -1352,8 +1362,8 @@ assert.match(fetchOnlyPanelText, /"className":"wsl-live"/, 'a fetch-only turn st
 assert.match(fetchOnlyPanelText, /抓取 3 个/, 'the live strip counts fetched pages without a search')
 assert.equal(
   (fetchOnlyPanelText.match(/"wsl-stat-count"/g) ?? []).length,
-  1,
-  'fetch-only header keeps only the page statistic and drops zero counters',
+  2,
+  'the fetch-only header and live strip each show the page statistic; zero counters are dropped',
 )
 assert.doesNotMatch(fetchOnlyPanelText, /会话累计引用/, 'fetch-only session summary omits zero search totals')
 assert.doesNotMatch(fetchOnlyPanelText, /0 次搜索/, 'fetch-only card does not claim zero searches')
@@ -1382,6 +1392,10 @@ assert.equal(sourcesList.type, 'ul', 'sources use list markup')
 assert.equal(sourcesList.props.role, 'list', 'list semantics survive flex layout')
 const fetchList = findNode(panelElement, 'wsl-fetch-list')
 assert.equal(fetchList.type, 'ul', 'fetched pages use list markup')
+const sourceMain = findNode(panelElement, 'wsl-source-main')
+assert.ok(sourceMain, 'source title and host share one line container')
+assert.ok(findNode(sourceMain, 'wsl-source-title'), 'the title is inside the one-line container')
+assert.ok(findNode(sourceMain, 'wsl-source-host'), 'the host is inside the one-line container')
 
 // The Session panel section sits after the Context section and reuses the same
 // latest-turn counters as the sidebar strip.
@@ -1644,10 +1658,20 @@ assert.ok(childItem, 'expanding the rollup lists the child session')
 childItem.props.onClick()
 assert.equal(openedChild, 'child-1', 'clicking a child opens that Session')
 
-const statusCell = findNode(panelElement, 'wsl-source-status')
+const sourceIcon = findNode(panelElement, 'wsl-source-icon')
+assert.ok(sourceIcon, 'the source icon hosts the row status badges')
+assert.match(sourceIcon.props['aria-label'], /已引用|可能看过|未引用/, 'the icon exposes its status to assistive tech')
 assert.ok(
-  elementsOfType(statusCell, 'span').some((node) => node.props?.className === 'wsl-sr'),
-  'source status cells expose a screen-reader label',
+  elementsOfType(panelElement, 'span').some((node) =>
+    String(node.props?.className).includes('wsl-source-badge-cited'),
+  ),
+  'cited rows carry a favicon badge',
+)
+assert.ok(
+  elementsOfType(panelElement, 'span').some((node) =>
+    String(node.props?.className).includes('wsl-source-badge-fetched'),
+  ),
+  'fetched rows carry a favicon badge',
 )
 assert.deepEqual(
   toolbarNode.children.filter((child) => child !== null).map((child) => child.props?.className),
@@ -1782,7 +1806,7 @@ try {
   stateOverrides.clear()
 }
 
-assert.equal((panelText.match(/"className":"wsl-source-status"/g) ?? []).length, 6, 'mixed list reserves the status column for every row')
+assert.equal((panelText.match(/"className":"wsl-source-badge /g) ?? []).length, 3, 'mixed list marks each status on its favicon')
 
 const noStatusFixture = {
   ...fixture,
@@ -1798,7 +1822,7 @@ const noStatusPanel = pane.component({
   useTabInfo: () => ({ tab: { navigation: { params: { sessionId: 'session-1', turn: 1 }, revision: 3 } } }),
   t,
 })
-assert.equal((JSON.stringify(noStatusPanel).match(/wsl-source-status/g) ?? []).length, 0, 'no-status list removes the column entirely')
+assert.equal((JSON.stringify(noStatusPanel).match(/wsl-source-badge/g) ?? []).length, 0, 'no-status rows carry no badges')
 
 // Without projection data both surfaces degrade to "unavailable" instead of throwing.
 const emptyEntry = turnTail.component({
