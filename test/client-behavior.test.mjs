@@ -856,3 +856,196 @@ test('a manual refresh is one-shot and never sticks to later requests', async ()
   )
 })
 
+test('the sidebar live strip tracks the newest turn and follows it only when asked', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  assert.ok(pane, 'the search pane must be registered')
+
+  const turn = (overrides) => ({
+    searchCalls: 1,
+    returned: 2,
+    cited: 1,
+    local: 1,
+    occurrences: 1,
+    queries: ['alpha'],
+    sourceCount: 2,
+    fetchCount: 0,
+    fetches: [],
+    sources: [],
+    ...overrides,
+  })
+  const initial = {
+    v: 1,
+    session: { searches: 2, returned: 4, cited: 2, occurrences: 2, fetched: 0, fetchFailed: 0 },
+    turns: {
+      1: turn({}),
+      2: turn({
+        searchCalls: 2,
+        returned: 3,
+        cited: 2,
+        queries: ['beta', 'gamma'],
+        fetchCount: 1,
+        fetches: [{ url: 'https://doc.test/a', statusCode: 200 }],
+        failedFetchCount: 1,
+        failedFetches: [{ url: 'https://bad.test/x' }],
+      }),
+    },
+  }
+
+  function Harness({ data, focusTurn, revision = 0 }) {
+    return React.createElement(pane.component, {
+      useProjection: () => data,
+      useTabInfo: () => ({
+        tab: {
+          navigation: {
+            params: focusTurn === undefined ? undefined : { turn: focusTurn },
+            revision,
+          },
+        },
+      }),
+      t,
+    })
+  }
+
+  const view = await mount(React.createElement(Harness, { data: initial }))
+  const live = view.container.querySelector('.wsl-live')
+  assert.ok(live, 'the fixed live strip renders above the scrolling body')
+  assert.equal(live.querySelector('.wsl-live-turn').textContent, t('panel.liveTurn', { turn: 2 }))
+  const metrics = live.querySelector('.wsl-live-metrics').textContent
+  assert.match(metrics, /搜索 2 次/, 'live metrics count the latest turn searches')
+  assert.match(metrics, /引用 2 个/, 'live metrics show the settled citation count')
+  assert.match(metrics, /失败 1 个/, 'live metrics surface fetch failures')
+  assert.equal(live.querySelector('.wsl-live-query').title, 'beta', 'the tooltip names the newest keyword')
+
+  const follow = view.getByRole('button', { name: t('panel.followLatest') })
+  assert.equal(follow.getAttribute('aria-pressed'), 'false', 'following is opt-in')
+
+  await act(async () => {
+    fireEvent.click(follow)
+  })
+  assert.equal(
+    view.getByRole('button', { name: t('panel.followLatest') }).getAttribute('aria-pressed'),
+    'true',
+  )
+  assert.equal(view.container.querySelectorAll('.wsl-card').length, 1, 'turn mode shows one card')
+  assert.equal(view.container.querySelector('.wsl-card').getAttribute('data-turn'), '2')
+  assert.ok(view.getByText(t('panel.followOn', { turn: 2 }), { selector: 'p' }))
+
+  const withTurn3 = {
+    ...initial,
+    turns: {
+      ...initial.turns,
+      3: turn({ queries: ['delta'], searchCalls: 1, returned: 1 }),
+    },
+  }
+  await act(async () => {
+    view.rerender(React.createElement(Harness, { data: withTurn3 }))
+  })
+  assert.equal(
+    view.container.querySelector('.wsl-live-turn').textContent,
+    t('panel.liveTurn', { turn: 3 }),
+    'the strip jumps to the newest turn as soon as it lands',
+  )
+  assert.equal(view.container.querySelector('.wsl-card').getAttribute('data-turn'), '3')
+
+  // The turn-tail entry navigates with a new revision; that explicit target
+  // must win over following, even while newer data keeps arriving.
+  await act(async () => {
+    view.rerender(React.createElement(Harness, { data: withTurn3, focusTurn: 1, revision: 1 }))
+  })
+  assert.equal(view.container.querySelector('.wsl-card').getAttribute('data-turn'), '1')
+  assert.equal(
+    view.getByRole('button', { name: t('panel.followLatest') }).getAttribute('aria-pressed'),
+    'false',
+    'an explicit navigation turns following off',
+  )
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('panel.followLatest') }))
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('panel.followLatest') }))
+  })
+  const withTurn4 = {
+    ...withTurn3,
+    turns: {
+      ...withTurn3.turns,
+      4: turn({ queries: ['epsilon'], searchCalls: 1, returned: 1 }),
+    },
+  }
+  await act(async () => {
+    view.rerender(React.createElement(Harness, { data: withTurn4, revision: 1 }))
+  })
+  assert.equal(
+    view.container.querySelector('.wsl-live-turn').textContent,
+    t('panel.liveTurn', { turn: 4 }),
+    'the strip keeps updating while following is off',
+  )
+  assert.equal(
+    view.container.querySelector('.wsl-card').getAttribute('data-turn'),
+    '3',
+    'turning following off keeps the reader on the selected turn',
+  )
+})
+
+test('the session panel search section follows projection updates', async () => {
+  const section = registrations.find(
+    (entry) =>
+      entry.options.name === 'conversation.session.panel.section' &&
+      entry.options.id === 'dsh-web-search-insights',
+  )
+  assert.ok(section, 'the Session panel section must be registered')
+
+  const turn = (overrides) => ({
+    searchCalls: 1,
+    returned: 2,
+    cited: 1,
+    local: 1,
+    occurrences: 1,
+    queries: ['alpha'],
+    sourceCount: 2,
+    fetchCount: 0,
+    fetches: [],
+    sources: [],
+    ...overrides,
+  })
+  const initial = {
+    v: 1,
+    session: { searches: 1, returned: 2, cited: 1, occurrences: 1, fetched: 0, fetchFailed: 0 },
+    turns: { 1: turn({}) },
+  }
+
+  function Harness({ data }) {
+    return React.createElement(section.component, {
+      useProjection: () => data,
+      sessionId: 'session-1',
+    })
+  }
+
+  const view = await mount(React.createElement(Harness, { data: initial }))
+  assert.match(view.container.textContent, /第 1 轮/)
+  const cellsOf = (row) => within(row).getAllByRole('cell').map((cell) => cell.textContent)
+  let rows = view.getAllByRole('row')
+  assert.equal(rows.length, 3, 'the mini table keeps a header and two rows')
+  assert.deepEqual(cellsOf(rows[1]), ['1', '2', '1', '0'])
+  assert.deepEqual(cellsOf(rows[2]), ['1', '2', '1', '0'])
+
+  const next = {
+    ...initial,
+    session: { searches: 3, returned: 9, cited: 2, occurrences: 3, fetched: 0, fetchFailed: 0 },
+    turns: {
+      ...initial.turns,
+      2: turn({ searchCalls: 2, returned: 7, cited: 1, queries: ['beta', 'gamma'] }),
+    },
+  }
+  await act(async () => {
+    view.rerender(React.createElement(Harness, { data: next }))
+  })
+  assert.match(view.container.textContent, /第 2 轮/)
+  rows = view.getAllByRole('row')
+  assert.deepEqual(cellsOf(rows[1]), ['2', '7', '1', '0'])
+  assert.deepEqual(cellsOf(rows[2]), ['3', '9', '2', '0'])
+})

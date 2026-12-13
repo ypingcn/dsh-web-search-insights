@@ -1194,6 +1194,7 @@ const emptyStatsPanel = pane.component({
 const emptyStatsText = JSON.stringify(emptyStatsPanel)
 assert.match(emptyStatsText, /还没有联网记录/)
 assert.doesNotMatch(emptyStatsText, /"className":"wsl-head"/, 'an empty session does not reserve a zero-height stats row')
+assert.doesNotMatch(emptyStatsText, /"className":"wsl-live"/, 'an empty session shows no live strip')
 
 const panelElement = pane.component({
   useProjection: () => fixture,
@@ -1235,6 +1236,11 @@ assert.match(panelText, /"aria-checked":"true"/, 'scope and filters expose the s
 assert.match(panelText, /"role":"radiogroup"/, 'segmented controls are grouped for assistive tech')
 assert.match(panelText, /"className":"wsl-stat-visual"/, 'visual counters sit next to an accessible summary')
 assert.match(panelText, /"aria-live":"polite"/, 'panel state changes are announced')
+assert.match(panelText, /"className":"wsl-live"/, 'a fixed live strip sits above the scrolling body')
+assert.match(panelText, /跟随最新/, 'the live strip offers the follow control')
+assert.match(panelText, /"aria-pressed":"false"/, 'an explicit turn navigation starts with following off')
+assert.match(panelText, /搜索 1 次 · 返回 2 条 · 引用 2 个 · 抓取 2 个/, 'the live strip summarizes the newest turn')
+assert.match(panelText, /"className":"wsl-live-query"/, 'the newest keyword is shown next to the turn number')
 assert.doesNotMatch(panelText, /"children":\["按域名分组"\]/)
 
 // A fetch-only turn keeps a card: fetch count replaces the zero-search label
@@ -1253,6 +1259,8 @@ const fetchOnlyPanel = pane.component({
 const fetchOnlyPanelText = JSON.stringify(fetchOnlyPanel)
 assert.match(fetchOnlyPanelText, /3 个页面/, 'fetch-only card surfaces the fetched page count')
 assert.match(fetchOnlyPanelText, /获取 3 个网页/, 'fetch-only session summary keeps only the fetched total')
+assert.match(fetchOnlyPanelText, /"className":"wsl-live"/, 'a fetch-only turn still gets a live strip')
+assert.match(fetchOnlyPanelText, /抓取 3 个/, 'the live strip counts fetched pages without a search')
 assert.equal(
   (fetchOnlyPanelText.match(/"wsl-stat-count"/g) ?? []).length,
   1,
@@ -1285,6 +1293,81 @@ assert.equal(sourcesList.type, 'ul', 'sources use list markup')
 assert.equal(sourcesList.props.role, 'list', 'list semantics survive flex layout')
 const fetchList = findNode(panelElement, 'wsl-fetch-list')
 assert.equal(fetchList.type, 'ul', 'fetched pages use list markup')
+
+// The Session panel section sits after the Context section and reuses the same
+// latest-turn counters as the sidebar strip.
+const asideSection = registrations.find(
+  (entry) =>
+    entry.options.name === 'conversation.session.panel.section' &&
+    entry.options.id === 'dsh-web-search-insights',
+)
+assert.ok(asideSection, 'the Session panel section must be registered')
+assert.equal(asideSection.options.order, 20, 'the section follows the Context section')
+assert.equal(asideSection.options.label(), '搜索洞察')
+const asideElement = asideSection.component({
+  useProjection: () => fixture,
+  sessionId: 'session-1',
+})
+const asideText = JSON.stringify(asideElement)
+assert.match(asideText, /"className":"wsi-aside"/)
+assert.match(asideText, /实时/)
+assert.match(asideText, /第 1 轮/)
+assert.match(asideText, /"className":"wsi-aside-table"/)
+assert.match(asideText, /"role":"table"/)
+const asideTable = findNode(asideElement, 'wsi-aside-table')
+assert.ok(asideTable, 'the section renders a compact table')
+const asideRows = asideTable.children.filter(
+  (child) => child !== null && String(child.props?.className).includes('wsi-aside-trow'),
+)
+assert.equal(asideRows.length, 3, 'one header row and two data rows')
+const asideHeaders = asideRows[0].children
+  .filter((cell) => cell !== null && cell.props?.role === 'columnheader')
+  .map((cell) => cell.children.join(''))
+assert.deepEqual(asideHeaders, ['', '搜索', '来源', '引用', '抓取'], 'the header names every column once')
+const asideCells = (row) =>
+  row.children
+    .filter((cell) => cell !== null && cell.props?.role === 'cell')
+    .map((cell) => cell.children.join(''))
+assert.equal(asideRows[1].children[0].children.join(''), '本轮')
+assert.equal(asideRows[2].children[0].children.join(''), '会话')
+assert.deepEqual(asideCells(asideRows[1]), ['1', '2', '2', '2'], 'the turn row carries the latest counters')
+assert.deepEqual(asideCells(asideRows[2]), ['2', '3', '2', '2'], 'the session row carries the totals')
+assert.match(asideText, /查看/)
+const failedAside = asideSection.component({
+  useProjection: () => ({
+    ...fixture,
+    turns: {
+      1: {
+        ...fixture.turns[1],
+        failedFetchCount: 1,
+        failedFetches: [{ url: 'https://bad.test/x' }],
+      },
+    },
+  }),
+  sessionId: 'session-1',
+})
+const failedRows = findNode(failedAside, 'wsi-aside-table').children.filter(
+  (child) => child !== null && String(child.props?.className).includes('wsi-aside-trow'),
+)
+const failedFetchCell = failedRows[1].children
+  .filter((cell) => cell !== null && cell.props?.role === 'cell')
+  .at(-1)
+assert.match(failedFetchCell.props.className, /wsi-aside-cell-warn/, 'a failed fetch tints its cell')
+assert.match(failedFetchCell.props['aria-label'], /失败 1 个/, 'the failure count stays available to assistive tech')
+const asideOpen = findNode(asideElement, 'wsi-aside-open')
+assert.ok(asideOpen, 'the section links to the full search panel')
+asideOpen.props.onClick()
+assert.deepEqual(
+  opened,
+  { kind: 'web-search-insights', options: { params: { sessionId: 'session-1', turn: 1 } } },
+  'View opens the sidebar focused on the newest turn',
+)
+assert.equal(
+  asideSection.component({ useProjection: () => emptySession, sessionId: 'session-1' }),
+  null,
+  'a session without networked turns hides the section',
+)
+
 const statusCell = findNode(panelElement, 'wsl-source-status')
 assert.ok(
   elementsOfType(statusCell, 'span').some((node) => node.props?.className === 'wsl-sr'),
