@@ -46,7 +46,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-rc.2 <0.3.0"
+    "dsh": "^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-rc.1"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "^3.18.2"
@@ -76,7 +76,8 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.2.1-rc.2": "compatible"
+        "0.2.1-rc.2": "compatible",
+        "0.3.0": "compatible"
       }
     }
   },

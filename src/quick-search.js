@@ -58,16 +58,45 @@ export function getErrorCode(error) {
 }
 
 /**
- * Return the host's authentication rejection, failing closed.
- * @param {any} connection
+ * Build the carrier-neutral trust request an `admit()` admission consumes.
  * @param {import('node:http').IncomingMessage} request
+ * @returns {{ headers: import('node:http').IncomingHttpHeaders, method: string | undefined, url: string | undefined, socket: import('node:net').Socket }}
+ */
+function trustRequestOf(request) {
+  return {
+    headers: request.headers,
+    method: request.method,
+    url: request.url,
+    socket: request.socket,
+  }
+}
+
+/**
+ * Return the host's authentication rejection, failing closed.
+ *
+ * DSH 0.3.0 and later admit a route request in the web server and hand the
+ * resulting Peer to the handler, so a delivered Peer already proves admission.
+ * Earlier releases expose `connection.requestRejection(request)`; the
+ * carrier-neutral `connection.admit(request)` covers the same ground.
+ *
+ * @param {any} connection - the host's connection service.
+ * @param {import('node:http').IncomingMessage} request
+ * @param {any} [peer] - Peer the web server admitted this request for.
  * @returns {401 | 403 | undefined}
  */
-export function getRouteRejection(connection, request) {
+export function getRouteRejection(connection, request, peer) {
   try {
-    if (typeof connection?.requestRejection !== 'function') return 403
-    const rejection = connection.requestRejection(request)
-    return rejection === undefined ? undefined : rejection === 401 ? 401 : 403
+    if (peer !== undefined && peer !== null) return undefined
+    if (typeof connection?.requestRejection === 'function') {
+      const rejection = connection.requestRejection(request)
+      return rejection === undefined ? undefined : rejection === 401 ? 401 : 403
+    }
+    if (typeof connection?.admit === 'function') {
+      const admission = connection.admit(trustRequestOf(request))
+      if (admission === undefined || admission.rejection === undefined) return undefined
+      return admission.rejection === 401 ? 401 : 403
+    }
+    return 403
   } catch {
     return 403
   }
@@ -219,8 +248,9 @@ export function readQuickSearchRequest(body) {
  *   bucket: TokenBucket,
  * }} limits - per-route timeout, concurrency cap, its shared counter, and the
  *   shared rate-limit bucket.
+ * @param {any} [peer] - Peer the web server admitted this request for.
  */
-async function handleQuickSearch(web, connection, isEnabled, request, response, limits) {
+async function handleQuickSearch(web, connection, isEnabled, request, response, limits, peer) {
   if (isClosed(response)) return
   if (!isEnabled()) {
     sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
@@ -231,7 +261,7 @@ async function handleQuickSearch(web, connection, isEnabled, request, response, 
     response.end()
     return
   }
-  const rejection = getRouteRejection(connection, request)
+  const rejection = getRouteRejection(connection, request, peer)
   if (rejection !== undefined) {
     sendJson(response, rejection, {
       ok: false,
@@ -418,13 +448,14 @@ export function installQuickSearchRoute(ctx, options = {}, isEnabled = () => tru
           handler: (
             /** @type {import('node:http').IncomingMessage} */ request,
             /** @type {import('node:http').ServerResponse} */ response,
+            /** @type {any} [peer] */ peer,
           ) =>
             handleQuickSearch(scope.web, scope.connection, isEnabled, request, response, {
               timeoutMs,
               maxConcurrent,
               gate,
               bucket,
-            }),
+            }, peer),
         }),
       'web-search-insights: quick search route',
     )

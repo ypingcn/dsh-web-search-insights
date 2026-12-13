@@ -506,7 +506,7 @@ const fakeCtx = {
 installStatsRoute(fakeCtx, () => activeFile, () => enabled)
 assert.equal(route.path, STATS_PATH)
 
-async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method = 'GET' } = {}) {
+async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method = 'GET', peer } = {}) {
   const params = new URLSearchParams()
   if (days !== undefined) params.set('days', String(days))
   if (tz !== undefined) params.set('tz', tz)
@@ -530,7 +530,7 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
       this.payload = payload
     },
   }
-  await route.handler(request, response)
+  await route.handler(request, response, peer)
   return {
     status: response.status,
     headers: response.headers,
@@ -635,6 +635,16 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   const { status, payload } = await get()
   assert.equal(status, 403)
   assert.equal(payload.error.code, 'FORBIDDEN')
+  rejection = undefined
+}
+
+// DSH 0.3.0 admits the route request in the web server and passes its Peer,
+// so a delivered Peer reaches the handler even when no legacy check exists.
+{
+  rejection = 403
+  const { status, payload } = await get({ peer: { principal: { kind: 'owner' } } })
+  assert.equal(status, 200)
+  assert.equal(payload.ok, true)
   rejection = undefined
 }
 

@@ -180,6 +180,16 @@ function installWith(search, options = {}) {
   rejection = undefined
 }
 
+// DSH 0.3.0 admits the route request in the web server and passes its Peer.
+{
+  rejection = 403
+  const { request, response } = exchange({ query: 'hello' })
+  await route.handler(request, response, { principal: { kind: 'owner' } })
+  assert.equal(response.status, 200)
+  assert.equal(JSON.parse(response.payload).ok, true)
+  rejection = undefined
+}
+
 {
   enabled = false
   const before = searchCalls

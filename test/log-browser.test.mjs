@@ -53,7 +53,7 @@ const tmpDir = join(tmpdir(), `dsh-log-browser-${process.pid}`)
 const logFile = join(tmpDir, 'audit.jsonl')
 
 /** One trusted GET against the route. Returns the parsed payload. */
-async function get({ q, tool, status, from, to, host, tz, offset, limit, headers, remoteAddress, method = 'GET', url } = {}) {
+async function get({ q, tool, status, from, to, host, tz, offset, limit, headers, remoteAddress, method = 'GET', url, peer } = {}) {
   const params = new URLSearchParams()
   const filters = { q, tool, status, from, to, host, tz }
   for (const [key, value] of Object.entries(filters)) {
@@ -80,7 +80,7 @@ async function get({ q, tool, status, from, to, host, tz, offset, limit, headers
       this.payload = payload
     },
   }
-  await route.handler(request, response)
+  await route.handler(request, response, peer)
   return { status: response.status, payload: response.payload === '' ? null : JSON.parse(response.payload) }
 }
 
@@ -701,6 +701,15 @@ installLogBrowserRoute(fakeCtx, () => logFile, () => enabled)
   assert.equal(status, 403)
   assert.equal(payload.ok, false)
   assert.equal(payload.error.code, 'FORBIDDEN')
+  rejection = undefined
+}
+
+// DSH 0.3.0 admits the route request in the web server and passes its Peer.
+{
+  rejection = 403
+  const { status, payload } = await get({ peer: { principal: { kind: 'owner' } } })
+  assert.equal(status, 200)
+  assert.equal(payload.ok, true)
   rejection = undefined
 }
 

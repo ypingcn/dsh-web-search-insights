@@ -2368,8 +2368,9 @@ function remember(key, value) {
  * @param {(() => Record<string, any> | undefined) | undefined} getWriterHealth - audit-writer counters.
  * @param {import('node:http').IncomingMessage} request - incoming request.
  * @param {import('node:http').ServerResponse} response - outgoing response.
+ * @param {any} [peer] - Peer the web server admitted this request for.
  */
-async function handleStats(getFile, connection, isEnabled, getWriterHealth, request, response) {
+async function handleStats(getFile, connection, isEnabled, getWriterHealth, request, response, peer) {
   if (isClosed(response)) return
   if (!isEnabled()) {
     sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
@@ -2380,7 +2381,7 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
     response.end()
     return
   }
-  const rejection = getRouteRejection(connection, request)
+  const rejection = getRouteRejection(connection, request, peer)
   if (rejection !== undefined) {
     sendJson(response, rejection, {
       ok: false,
@@ -2552,7 +2553,8 @@ export function installStatsRoute(ctx, getFile, isEnabled = () => true, getWrite
           handler: (
             /** @type {import('node:http').IncomingMessage} */ request,
             /** @type {import('node:http').ServerResponse} */ response,
-          ) => handleStats(getter, scope.connection, isEnabled, getWriterHealth, request, response),
+            /** @type {any} [peer] */ peer,
+          ) => handleStats(getter, scope.connection, isEnabled, getWriterHealth, request, response, peer),
         }),
       'web-search-insights: stats route',
     )

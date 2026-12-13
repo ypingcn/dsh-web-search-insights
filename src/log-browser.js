@@ -1082,8 +1082,9 @@ async function streamExport(response, files, filter, format) {
  * @param {() => boolean} isEnabled - live master-switch getter.
  * @param {any} request - incoming request.
  * @param {any} response - outgoing response.
+ * @param {any} [peer] - Peer the web server admitted this request for.
  */
-async function handleLogBrowser(getFile, connection, isEnabled, request, response) {
+async function handleLogBrowser(getFile, connection, isEnabled, request, response, peer) {
   if (isClosed(response)) return
   if (!isEnabled()) {
     sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'route is disabled' } })
@@ -1094,7 +1095,7 @@ async function handleLogBrowser(getFile, connection, isEnabled, request, respons
     response.end()
     return
   }
-  const rejection = getRouteRejection(connection, request)
+  const rejection = getRouteRejection(connection, request, peer)
   if (rejection !== undefined) {
     sendJson(response, rejection, {
       ok: false,
@@ -1171,7 +1172,8 @@ export function installLogBrowserRoute(ctx, getFile, isEnabled = () => true) {
           handler: (
             /** @type {import('node:http').IncomingMessage} */ request,
             /** @type {import('node:http').ServerResponse} */ response,
-          ) => handleLogBrowser(getter, scope.connection, isEnabled, request, response),
+            /** @type {any} [peer] */ peer,
+          ) => handleLogBrowser(getter, scope.connection, isEnabled, request, response, peer),
         }),
       'web-search-insights: log browser route',
     )

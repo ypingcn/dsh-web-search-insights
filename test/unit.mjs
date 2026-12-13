@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, buildRecord, buildTurnSummary, Config, name, QUICK_SEARCH_PATH } from '../src/index.js'
 import { normalizeConfig, readConfigField, snapshotConfig } from '../src/config.js'
+import { getRouteRejection } from '../src/quick-search.js'
 import { JsonlWriter } from '../src/writer.js'
 
 /** Minimal Cordis context that records event handlers. */
@@ -831,6 +832,36 @@ try {
     quickResponse = await invokeQuick()
     assert.equal(quickResponse.status, 200, 're-enabling the view reopens the route')
     await disposeQuick()
+  }
+
+  // Route admission follows the API of the running DSH release.
+  {
+    const request = { headers: {}, method: 'GET', url: '/api/example' }
+    const peer = { principal: { kind: 'owner' } }
+    assert.equal(getRouteRejection({ requestRejection: () => undefined }, request), undefined)
+    assert.equal(getRouteRejection({ requestRejection: () => 401 }, request), 401)
+    assert.equal(getRouteRejection({ requestRejection: () => 403 }, request), 403)
+    assert.equal(
+      getRouteRejection({ requestRejection: () => 403 }, request, peer),
+      undefined,
+      'a Peer delivered by the web server proves the request was admitted',
+    )
+    assert.equal(getRouteRejection({}, request), 403, 'a connection without an admission surface fails closed')
+    assert.equal(getRouteRejection({ admit: () => ({ peer }) }, request), undefined)
+    assert.equal(getRouteRejection({ admit: () => ({ rejection: 401 }) }, request), 401)
+    assert.equal(getRouteRejection({ admit: () => ({ rejection: 503 }) }, request), 403)
+    assert.equal(
+      getRouteRejection(
+        {
+          admit: () => {
+            throw new Error('boom')
+          },
+        },
+        request,
+      ),
+      403,
+      'a throwing admission fails closed',
+    )
   }
 
   console.log(`dsh-web-search-insights (${name}): unit tests passed`)
