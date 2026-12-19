@@ -528,6 +528,20 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
       errors: [],
       coverage: { matchedRecords: 0 },
     },
+    hosts: [
+      {
+        host: 'example.com',
+        appearances: 2,
+        sourceUrls: 1,
+        citedUrls: 1,
+        citationRate: 1,
+        fetchCalls: 1,
+        fetchFailed: 0,
+        fetchSuccessRate: 1,
+        avgFetchMs: 80,
+        lastSeen: '2026-11-15T10:00:00.000Z',
+      },
+    ],
   }
   const requests = []
   globalThis.fetch = async (url) => {
@@ -569,6 +583,20 @@ test('a day or keyword in the statistics view drills into filtered logs', async 
   )
   assert.equal(keywordRequest.searchParams.get('q'), 'dsh 插件开发')
   assert.equal(keywordRequest.searchParams.get('from'), null, 'a keyword drill replaces the day filter')
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabHosts') }))
+  })
+  const hostButton = view.getByRole('button', { name: 'example.com' })
+  await act(async () => {
+    fireEvent.click(hostButton)
+  })
+  const hostRequest = new URL(
+    requests.filter((url) => url.includes('/logs')).at(-1),
+    'http://local.test',
+  )
+  assert.equal(hostRequest.searchParams.get('host'), 'example.com')
+  assert.equal(hostRequest.searchParams.get('q'), null, 'a domain drill starts from a clean filter set')
 })
 
 test('same-origin requests rely on host authentication without a plugin header', async () => {

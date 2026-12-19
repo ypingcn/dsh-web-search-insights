@@ -434,6 +434,32 @@ const statsFixture = {
     errors: [{ code: 'TIMEOUT', count: 1 }],
     coverage: { matchedRecords: 4, earliestDay: '2026-11-01' },
   },
+  hosts: [
+    {
+      host: 'example.com',
+      appearances: 3,
+      sourceUrls: 2,
+      citedUrls: 1,
+      citationRate: 0.5,
+      fetchCalls: 3,
+      fetchFailed: 1,
+      fetchSuccessRate: 2 / 3,
+      avgFetchMs: 120,
+      lastSeen: '2026-11-15T10:00:00.000Z',
+    },
+    {
+      host: 'docs.example.com',
+      appearances: 1,
+      sourceUrls: 1,
+      citedUrls: 0,
+      citationRate: 0,
+      fetchCalls: 1,
+      fetchFailed: 0,
+      fetchSuccessRate: 1,
+      avgFetchMs: 80,
+      lastSeen: '2026-11-14T09:00:00.000Z',
+    },
+  ],
   quality: {
     funnel: { searches: 4, sources: 6, cited: 2, fetches: 4, fetchSucceeded: 3 },
     avgSourcesPerSearch: 1.5,
@@ -458,9 +484,15 @@ stateOverrides.set('loading', 'ready')
 stateOverrides.set(30, 7)
 const statsReadyElement = statsPane.component({ t })
 const statsReadyText = JSON.stringify(statsReadyElement)
+stateOverrides.set('calls', 'hosts')
+const statsHostsText = JSON.stringify(statsPane.component({ t }))
 stateOverrides.clear()
 
 assert.match(statsReadyText, /搜索次数/, 'the ready view shows the call metric')
+assert.match(statsHostsText, /wss-hosts-tools/, 'the source insights tab owns its toolbar')
+assert.match(statsHostsText, /wss-host-link/, 'domains are clickable in the source table')
+assert.match(statsHostsText, /example\.com/, 'source domains are rendered')
+assert.match(statsHostsText, /50%/, 'citation rate is rendered')
 assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
 assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
 assert.equal(
@@ -481,8 +513,8 @@ assert.equal(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tab"/g) ?? []).length,
-  6,
-  'the view switcher exposes the search, keyword, cloud, fetch, quality, and log tabs',
+  7,
+  'the view switcher exposes the search, keyword, cloud, fetch, quality, source and log tabs',
 )
 assert.match(
   statsReadyText,
@@ -496,7 +528,7 @@ assert.match(
 )
 assert.equal(
   (statsReadyText.match(/"role":"tabpanel"/g) ?? []).length,
-  6,
+  7,
   'every view renders as a tab panel',
 )
 assert.match(

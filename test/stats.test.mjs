@@ -713,7 +713,7 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
 {
   await new Promise((resolve) => setTimeout(resolve, 700))
   const sidecar = JSON.parse(await readFile(routeFile + '.stats-index.json', 'utf8'))
-  assert.equal(sidecar.v, 1)
+  assert.equal(sidecar.v, 2)
   assert.equal(typeof sidecar.windowKey, 'string')
   assert.ok(sidecar.state.totals.calls >= 3)
   assert.ok(Array.isArray(sidecar.state.buckets))
@@ -814,6 +814,87 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
     forced.payload.value.generatedAt,
     'a second refresh inside the cooldown reuses the finished scan',
   )
+}
+
+// --- Host insights aggregate source, citation and fetch health per domain ---
+{
+  const hostFile = join(tmpDir, 'hosts.jsonl')
+  await writeFile(
+    hostFile,
+    jsonl([
+      search('2026-01-02T04:00:00.000Z', ['host one'], {
+        sessionId: 'host-session',
+        sourceCount: 2,
+        sources: [
+          { url: 'https://www.Example.com/a', title: 'A' },
+          { url: 'https://other.test/b', title: 'B' },
+        ],
+      }),
+      {
+        v: 1,
+        ts: '2026-01-02T04:05:00.000Z',
+        tool: 'turn',
+        kind: 'turn',
+        sessionId: 'host-session',
+        turn: 1,
+        searches: 1,
+        returned: 2,
+        cited: 1,
+        sourceKeys: ['https://www.example.com/a', 'https://other.test/b'],
+        citedKeys: ['https://www.example.com/a'],
+      },
+      {
+        v: 1,
+        ts: '2026-01-02T04:10:00.000Z',
+        tool: 'web_fetch',
+        callId: 'host-fetch-ok',
+        url: 'https://www.example.com/a',
+        ok: true,
+        executeMs: 100,
+      },
+      {
+        v: 1,
+        ts: '2026-01-02T04:11:00.000Z',
+        tool: 'web_fetch',
+        callId: 'host-fetch-fail',
+        url: 'https://other.test/b',
+        ok: false,
+        durationMs: 300,
+        error: { code: 'TIMEOUT' },
+      },
+      search('2026-01-02T04:20:00.000Z', ['host two'], {
+        sessionId: 'host-session',
+        sourceCount: 1,
+        sources: [{ url: 'https://other.test/b', title: 'B' }],
+      }),
+    ]),
+  )
+  const result = await aggregateLogs([hostFile], {
+    days: 2,
+    timeZone: 'UTC',
+    now: Date.parse('2026-01-02T12:00:00.000Z'),
+  })
+  const hosts = new Map(result.hosts.map((row) => [row.host, row]))
+  const example = hosts.get('example.com')
+  const other = hosts.get('other.test')
+  assert.ok(example, 'www sources are normalized under the bare host')
+  assert.ok(other, 'fetch-only hosts also appear')
+  assert.equal(example.appearances, 1, 'source appearances are counted per source entry')
+  assert.equal(example.sourceUrls, 1, 'turn summaries provide the returned URL count')
+  assert.equal(example.citedUrls, 1, 'cited URLs are counted per host')
+  assert.equal(example.citationRate, 1, 'citation rate is cited/returned per host')
+  assert.equal(example.fetchCalls, 1)
+  assert.equal(example.fetchFailed, 0)
+  assert.equal(example.fetchSuccessRate, 1)
+  assert.equal(example.avgFetchMs, 100)
+  assert.equal(example.lastSeen, '2026-01-02T04:10:00.000Z')
+  assert.equal(other.appearances, 2, 'repeated sources count each occurrence')
+  assert.equal(other.citationRate, 0, 'un-cited hosts keep a zero citation rate')
+  assert.equal(other.fetchFailed, 1)
+  assert.equal(other.fetchSuccessRate, 0)
+  assert.equal(other.avgFetchMs, 300)
+  assert.equal(other.lastSeen, '2026-01-02T04:20:00.000Z')
+  assert.equal(result.hosts[0].host, 'other.test', 'hosts sort by appearances')
 }
 
 await rm(tmpDir, { recursive: true, force: true })

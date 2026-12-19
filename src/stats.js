@@ -144,6 +144,8 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchErrors
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
+ * @property {Map<string, { calls: number, failed: number, ms: number, timed: number, lastSeen: number }>} hostFetchDetail
+ * @property {Map<string, number>} hostLastSeen
  * @property {number[]} durations
  * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
  * @property {number} durationCount
@@ -189,6 +191,8 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchErrors
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
+ * @property {Map<string, { calls: number, failed: number, ms: number, timed: number, lastSeen: number }>} hostFetchDetail
+ * @property {Map<string, number>} hostLastSeen
  * @property {number[]} durations
  * @property {Array<{ tool: string, ts: string, ms: number, label: string }>} durationCalls
  * @property {number} durationCount
@@ -267,6 +271,18 @@ const CACHE_MAX_ENTRIES = 8
  *     window: { cited: number, returned: number, rate: number },
  *   },
  * }} quality
+ * @property {Array<{
+ *   host: string,
+ *   appearances: number,
+ *   sourceUrls: number,
+ *   citedUrls: number,
+ *   citationRate: number | null,
+ *   fetchCalls: number,
+ *   fetchFailed: number,
+ *   fetchSuccessRate: number | null,
+ *   avgFetchMs: number | null,
+ *   lastSeen: string | null,
+ * }>} hosts
  * @property {{ writes?: number, failures?: number, dropped?: number, rotations?: number, file?: string }} [writer] -
  *   audit-writer health, when the host exposes it
  */
@@ -922,6 +938,21 @@ function addDurationSample(state, ms, call) {
 }
 
 /**
+ * Update a host's most recent activity timestamp.
+ * @param {ScanState} state
+ * @param {string} host
+ * @param {string} ts
+ * @returns {void}
+ */
+function touchHostLastSeen(state, host, ts) {
+  if (host === '') return
+  const at = Date.parse(ts)
+  if (!Number.isFinite(at)) return
+  const previous = state.hostLastSeen.get(host)
+  if (previous === undefined || at > previous) state.hostLastSeen.set(host, at)
+}
+
+/**
  * Fold one in-window `web_fetch` record into the fetch counters. Fetch
  * metrics stay separate from search calls so the existing "search count"
  * meaning never changes.
@@ -956,7 +987,21 @@ function foldFetch(record, state) {
   state.fetchStatuses.set(status, (state.fetchStatuses.get(status) ?? 0) + 1)
 
   const host = typeof record.url === 'string' ? hostOfUrl(record.url) : ''
-  if (host !== '') state.fetchHosts.set(host, (state.fetchHosts.get(host) ?? 0) + 1)
+  if (host !== '') {
+    state.fetchHosts.set(host, (state.fetchHosts.get(host) ?? 0) + 1)
+    touchHostLastSeen(state, host, ts)
+    const detail =
+      state.hostFetchDetail.get(host) ?? { calls: 0, failed: 0, ms: 0, timed: 0, lastSeen: 0 }
+    detail.calls += 1
+    if (record.ok === false) detail.failed += 1
+    if (duration !== undefined) {
+      detail.ms += duration
+      detail.timed += 1
+    }
+    const at = Date.parse(ts)
+    if (Number.isFinite(at) && at > detail.lastSeen) detail.lastSeen = at
+    state.hostFetchDetail.set(host, detail)
+  }
 
   if (record.ok === false) {
     const code =
@@ -976,6 +1021,7 @@ function foldFetch(record, state) {
  */
 function foldTurnSummary(record, state) {
   state.turnSummaries += 1
+  const ts = typeof record.ts === 'string' ? record.ts : ''
   const sessionId = typeof record.sessionId === 'string' ? record.sessionId : ''
   if (sessionId === '') return
   const turn = Number.isInteger(record.turn) ? record.turn : 0
@@ -987,6 +1033,7 @@ function foldTurnSummary(record, state) {
     for (const key of record.sourceKeys) {
       if (typeof key === 'string' && key !== '' && state.windowSourceKeys.size < 5000) {
         state.windowSourceKeys.add(key)
+        touchHostLastSeen(state, hostOfUrl(key), ts)
       }
     }
   }
@@ -994,6 +1041,7 @@ function foldTurnSummary(record, state) {
     for (const key of record.citedKeys) {
       if (typeof key === 'string' && key !== '' && state.windowCitedKeys.size < 5000) {
         state.windowCitedKeys.add(key)
+        touchHostLastSeen(state, hostOfUrl(key), ts)
       }
     }
   }
@@ -1085,7 +1133,10 @@ function foldRecord(record, state) {
     for (const source of record.sources) {
       if (source === null || typeof source !== 'object' || typeof source.url !== 'string') continue
       const host = hostOfUrl(source.url)
-      if (host !== '') state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + 1)
+      if (host !== '') {
+        state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + 1)
+        touchHostLastSeen(state, host, typeof record.ts === 'string' ? record.ts : '')
+      }
     }
   }
 
@@ -1205,6 +1256,8 @@ function createScanState(timeZone, labels, maxKeywords) {
     fetchErrors: new Map(),
     searchTruncated: 0,
     sourceHosts: new Map(),
+    hostFetchDetail: new Map(),
+    hostLastSeen: new Map(),
     durations: [],
     durationCalls: [],
     durationCount: 0,
@@ -1268,6 +1321,8 @@ function finalizeStatsState(state, fileCount, meta) {
     fetchErrors: state.fetchErrors,
     searchTruncated: state.searchTruncated,
     sourceHosts: state.sourceHosts,
+    hostFetchDetail: state.hostFetchDetail,
+    hostLastSeen: state.hostLastSeen,
     durations: state.durations,
     durationCalls: state.durationCalls,
     durationCount: state.durationCount,
@@ -1349,6 +1404,8 @@ function stateFromCore(core) {
     fetchErrors: core.fetchErrors,
     searchTruncated: core.searchTruncated,
     sourceHosts: core.sourceHosts,
+    hostFetchDetail: core.hostFetchDetail ?? new Map(),
+    hostLastSeen: core.hostLastSeen ?? new Map(),
     durations: core.durations,
     durationCalls: core.durationCalls,
     durationCount: readDurationCount(core),
@@ -1415,6 +1472,19 @@ function mergeCoreIntoState(state, core) {
   for (const [key, count] of core.fetchErrors) state.fetchErrors.set(key, (state.fetchErrors.get(key) ?? 0) + count)
   state.searchTruncated += core.searchTruncated
   for (const [host, count] of core.sourceHosts) state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + count)
+  for (const [host, detail] of core.hostFetchDetail ?? []) {
+    const existing =
+      state.hostFetchDetail.get(host) ?? { calls: 0, failed: 0, ms: 0, timed: 0, lastSeen: 0 }
+    existing.calls += detail.calls ?? 0
+    existing.failed += detail.failed ?? 0
+    existing.ms += detail.ms ?? 0
+    existing.timed += detail.timed ?? 0
+    existing.lastSeen = Math.max(existing.lastSeen, detail.lastSeen ?? 0)
+    state.hostFetchDetail.set(host, existing)
+  }
+  for (const [host, at] of core.hostLastSeen ?? []) {
+    state.hostLastSeen.set(host, Math.max(state.hostLastSeen.get(host) ?? 0, at))
+  }
   // Bounded merge: the reservoirs are capped, so a delta can never grow them
   // past the cap (and spreading a huge array would risk a stack overflow).
   state.durationCount += readDurationCount(core)
@@ -1495,6 +1565,8 @@ function estimateCoreBytes(core) {
   bytes += core.fetchHosts.size * 80
   bytes += core.fetchErrors.size * 80
   bytes += core.sourceHosts.size * 80
+  bytes += (core.hostFetchDetail?.size ?? 0) * 96
+  bytes += (core.hostLastSeen?.size ?? 0) * 48
   bytes += core.citationSessions.size * 96
   bytes += core.windowSourceKeys.size * 64
   bytes += core.windowCitedKeys.size * 64
@@ -1632,7 +1704,7 @@ async function stampFiles(files) {
  */
 function serializeIncremental(windowKey, entry) {
   return {
-    v: 1,
+    v: 2,
     windowKey,
     timeZone: entry.timeZone,
     days: entry.days,
@@ -1664,6 +1736,8 @@ function serializeIncremental(windowKey, entry) {
       fetchErrors: [...entry.state.fetchErrors.entries()],
       searchTruncated: entry.state.searchTruncated,
       sourceHosts: [...entry.state.sourceHosts.entries()],
+      hostFetchDetail: [...entry.state.hostFetchDetail.entries()],
+      hostLastSeen: [...entry.state.hostLastSeen.entries()],
       durations: entry.state.durations,
       durationCalls: entry.state.durationCalls,
       durationCount: entry.state.durationCount,
@@ -1686,7 +1760,7 @@ function serializeIncremental(windowKey, entry) {
  * @returns {IncrementalState | undefined}
  */
 function deserializeIncremental(data, windowKey) {
-  if (data === null || typeof data !== 'object' || data.v !== 1 || data.windowKey !== windowKey) {
+  if (data === null || typeof data !== 'object' || data.v !== 2 || data.windowKey !== windowKey) {
     return undefined
   }
   const raw = data.state
@@ -1737,6 +1811,8 @@ function deserializeIncremental(data, windowKey) {
     fetchErrors: new Map(Array.isArray(raw.fetchErrors) ? raw.fetchErrors : []),
     searchTruncated: raw.searchTruncated ?? 0,
     sourceHosts: new Map(Array.isArray(raw.sourceHosts) ? raw.sourceHosts : []),
+    hostFetchDetail: new Map(Array.isArray(raw.hostFetchDetail) ? raw.hostFetchDetail : []),
+    hostLastSeen: new Map(Array.isArray(raw.hostLastSeen) ? raw.hostLastSeen : []),
     durations: Array.isArray(raw.durations) ? raw.durations : [],
     durationCalls: Array.isArray(raw.durationCalls) ? raw.durationCalls : [],
     durationCount: readDurationCount(raw),
@@ -2150,6 +2226,61 @@ function durationSummary(values, count, sum, slow) {
   }
 }
 
+/**
+ * Aggregate per-domain source, citation and fetch health for the host tab.
+ * @param {AggregateInput} result
+ */
+function shapeHosts(result) {
+  /** @type {Map<string, any>} */
+  const rows = new Map()
+  /** @param {string} host */
+  const ensure = (host) => {
+    let row = rows.get(host)
+    if (row === undefined) {
+      row = { host, appearances: 0, sourceUrls: 0, citedUrls: 0, fetchCalls: 0, fetchFailed: 0, fetchMs: 0, fetchTimed: 0, lastSeen: 0 }
+      rows.set(host, row)
+    }
+    return row
+  }
+  for (const [host, count] of result.sourceHosts ?? []) ensure(host).appearances += count
+  for (const [host, count] of result.fetchHosts ?? []) ensure(host).fetchCalls += count
+  for (const [host, detail] of result.hostFetchDetail ?? []) {
+    const row = ensure(host)
+    row.fetchFailed += detail.failed ?? 0
+    row.fetchMs += detail.ms ?? 0
+    row.fetchTimed += detail.timed ?? 0
+    if ((detail.lastSeen ?? 0) > row.lastSeen) row.lastSeen = detail.lastSeen
+  }
+  for (const [host, at] of result.hostLastSeen ?? []) ensure(host).lastSeen = Math.max(ensure(host).lastSeen, at)
+  for (const key of result.windowSourceKeys ?? []) {
+    const host = hostOfUrl(key)
+    if (host !== '') ensure(host).sourceUrls += 1
+  }
+  for (const key of result.windowCitedKeys ?? []) {
+    const host = hostOfUrl(key)
+    if (host !== '') ensure(host).citedUrls += 1
+  }
+  return [...rows.values()]
+    .map((row) => ({
+      host: row.host,
+      appearances: row.appearances,
+      sourceUrls: row.sourceUrls,
+      citedUrls: row.citedUrls,
+      citationRate: row.sourceUrls > 0 ? row.citedUrls / row.sourceUrls : null,
+      fetchCalls: row.fetchCalls,
+      fetchFailed: row.fetchFailed,
+      fetchSuccessRate: row.fetchCalls > 0 ? (row.fetchCalls - row.fetchFailed) / row.fetchCalls : null,
+      avgFetchMs: row.fetchTimed > 0 ? Math.round(row.fetchMs / row.fetchTimed) : null,
+      lastSeen: row.lastSeen > 0 ? new Date(row.lastSeen).toISOString() : null,
+    }))
+    .sort(
+      (left, right) =>
+        right.appearances - left.appearances ||
+        right.fetchCalls - left.fetchCalls ||
+        (left.host < right.host ? -1 : left.host > right.host ? 1 : 0),
+    )
+}
+
 /** @param {AggregateInput} result @returns {AggregateResult} */
 function shapeResult(result) {
   const citationSessions = [...result.citationSessions.values()]
@@ -2228,6 +2359,7 @@ function shapeResult(result) {
           : {}),
       },
     },
+    hosts: shapeHosts(result),
     quality: {
       funnel: {
         searches: result.totals.calls,
