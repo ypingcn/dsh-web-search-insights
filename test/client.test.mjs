@@ -498,6 +498,7 @@ assert.match(statsHostsText, /50%/, 'citation rate is rendered')
 assert.match(statsReadyText, /wss-metric-action/, 'the failure metric is a drill-down control')
 assert.match(statsReadyText, /查看失败调用日志/, 'the metric names its log destination')
 assert.match(statsReadyText, /查看失败的抓取日志/, 'the fetch failure metric names its log destination')
+assert.match(statsReadyText, /恢复默认筛选/, 'the statistics view offers a saved-preference reset')
 assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
 assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
 assert.equal(

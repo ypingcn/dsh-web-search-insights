@@ -1469,3 +1469,58 @@ test('sidebar scope, source filter and grouping survive remounts', async () => {
     'domain grouping is restored',
   )
 })
+
+test('restoring default filters clears saved preferences and resets the statistics view', async () => {
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats') ? response({ ok: true, value: failedStatsFixture }) : logResponse([], 0)
+  localStorage.setItem('dsh.web-search-insights.panel.group-mode', '"domain"')
+
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('stats.range', { count: 7 }) }))
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.keywordsTitle') }))
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabLogs') }))
+  })
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.change(view.getByRole('combobox', { name: t('log.filterTool') }), {
+      target: { value: 'web_fetch' },
+    })
+  })
+  await act(async () => {})
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('stats.resetPrefs') }))
+  })
+  await act(async () => {})
+
+  assert.equal(
+    view.getByRole('radio', { name: t('stats.range', { count: 30 }) }).getAttribute('aria-checked'),
+    'true',
+    'the range returns to the default',
+  )
+  assert.equal(
+    view.getByRole('tab', { name: t('stats.metricCalls') }).getAttribute('aria-selected'),
+    'true',
+    'the view returns to the default tab',
+  )
+  assert.equal(
+    localStorage.getItem('dsh.web-search-insights.panel.group-mode'),
+    null,
+    'unmounted panel preferences are removed',
+  )
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabLogs') }))
+  })
+  await act(async () => {})
+  assert.equal(
+    view.getByRole('combobox', { name: t('log.filterTool') }).value,
+    '',
+    'the log tool filter returns to all tools',
+  )
+})
