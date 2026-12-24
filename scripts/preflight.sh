@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # preflight.sh — 发布前预检 + 可选的 git 收尾（除了这些“询问后才执行”的动作外不改动仓库；绝不发布）
 #
-# 顺序：环境信息 → git status（强制打印）→ 测试/语法 → 版本号（询问）
+# 顺序：环境信息 → git status（强制打印）→ 测试/类型/语法 → 版本号（询问）
 #       → git add（询问）→ git commit（询问，信息自动带版本号）→ git push（询问）
 #       → 打包与 dry-run 发布 → npm 登录
 #
@@ -97,8 +97,9 @@ else
   note "⚠️  工作区不干净：npm pack 打的是当前工作区内容，未提交的改动也会随包发出去。"
 fi
 
-step "3/8 测试与语法检查"
+step "3/8 测试、类型与语法检查"
 npm test
+npm run typecheck
 npm run check
 
 step "4/8 版本号"
