@@ -144,6 +144,10 @@ export function apply(ctx, config) {
   /** Summaries that failed their retry window and will be retried when the handle is ready. */
   /** @type {Array<{ session: any, sessionId: string, turn: number }>} */
   const summaryQueue = []
+  /** Pending retry timers for turn summaries, cleared by the disposer. */
+  const summaryTimers = new Set()
+  /** Set by the disposer so queued retries stop scheduling work. */
+  let disposed = false
 
   ctx.on('tools/pre-execute', (/** @type {any} */ exec, /** @type {any} */ next) => {
     try {
@@ -319,19 +323,24 @@ export function apply(ctx, config) {
       if (oldest !== undefined) summaryKeys.delete(oldest)
     }
     const enqueue = () => {
+      if (disposed) return
       if (summaryQueue.some((item) => item.sessionId === sessionId && item.turn === turn)) return
       summaryQueue.push({ session, sessionId, turn })
       if (summaryQueue.length > 20) summaryQueue.shift()
     }
     /** @param {number} remaining */
     const attempt = (remaining) => {
-      if (!options.enabled) return
+      if (!options.enabled || disposed) return
       if (writeSummaryIfReady(session, sessionId, turn)) {
         flushSummaryQueue()
         return
       }
       if (remaining > 0) {
-        setTimeout(() => attempt(remaining - 1), SUMMARY_RETRY_MS)
+        const timer = setTimeout(() => {
+          summaryTimers.delete(timer)
+          attempt(remaining - 1)
+        }, SUMMARY_RETRY_MS)
+        summaryTimers.add(timer)
         return
       }
       enqueue()
@@ -385,6 +394,10 @@ export function apply(ctx, config) {
   })
 
   return async () => {
+    disposed = true
+    for (const timer of summaryTimers) clearTimeout(timer)
+    summaryTimers.clear()
+    summaryQueue.length = 0
     if (projection !== undefined) {
       const previous = projection
       projection = undefined

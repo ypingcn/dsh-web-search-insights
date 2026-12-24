@@ -6,7 +6,7 @@ const { window } = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
 })
 
-for (const name of ['window', 'document', 'navigator', 'HTMLElement', 'Node', 'MutationObserver']) {
+for (const name of ['window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'Node', 'MutationObserver']) {
   Object.defineProperty(globalThis, name, {
     configurable: true,
     writable: true,

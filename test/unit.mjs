@@ -271,6 +271,37 @@ try {
     assert.equal(summary.sessionCited, 3)
   }
 
+  // 3c-bis. Disposing cancels pending turn-summary retry timers and their warning.
+  {
+    const staleFile = join(root, 'turn-summary-disposed.jsonl')
+    const warnings = []
+    ctx = createContext()
+    ctx.logger = {
+      info() {},
+      warn(message) {
+        warnings.push(String(message))
+      },
+      error() {},
+    }
+    ctx.inject = (services, factory) => {
+      if (services[0] === 'sessionProjections') {
+        factory({
+          sessionProjections: {
+            register: () => ({
+              stateOf: () => ({ turns: {}, session: {} }),
+            }),
+          },
+        })
+      }
+      return { dispose: async () => {} }
+    }
+    dispose = apply(ctx, { file: staleFile })
+    ctx.emit('session/event', { id: 'session-1' }, { type: 'turn/end', data: { turn: 3 } })
+    await dispose()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.deepEqual(warnings, [], 'disposing cancels pending turn-summary retries')
+  }
+
   // 3d. The host observer measures duration and reads the current turn.
   {
     const timedFile = join(root, 'timed.jsonl')

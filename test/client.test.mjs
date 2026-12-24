@@ -31,7 +31,9 @@ const fakeReact = {
   },
   useState(initial) {
     if (stateOverrides.has(initial)) return [stateOverrides.get(initial), () => {}]
-    return [typeof initial === 'function' ? initial() : initial, () => {}]
+    const resolved = typeof initial === 'function' ? initial() : initial
+    if (stateOverrides.has(resolved)) return [stateOverrides.get(resolved), () => {}]
+    return [resolved, () => {}]
   },
   useEffect() {},
   useLayoutEffect() {},
@@ -493,6 +495,9 @@ assert.match(statsHostsText, /wss-hosts-tools/, 'the source insights tab owns it
 assert.match(statsHostsText, /wss-host-link/, 'domains are clickable in the source table')
 assert.match(statsHostsText, /example\.com/, 'source domains are rendered')
 assert.match(statsHostsText, /50%/, 'citation rate is rendered')
+assert.match(statsReadyText, /wss-metric-action/, 'the failure metric is a drill-down control')
+assert.match(statsReadyText, /查看失败调用日志/, 'the metric names its log destination')
+assert.match(statsReadyText, /查看失败的抓取日志/, 'the fetch failure metric names its log destination')
 assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
 assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
 assert.equal(
@@ -899,6 +904,8 @@ try {
   assert.match(persistedText, /A snippet/)
   assert.match(persistedText, /2026-01-02/)
   assert.match(persistedText, /"role":"list"/, 'flex results keep list semantics')
+  assert.match(persistedText, /复制结果/, 'quick results offer a Markdown copy action')
+  assert.match(persistedText, /wsq-result-head/, 'the copy action shares the result header row')
   const dateNode = findClass(thirdRender, 'wsq-result-date')
   assert.equal(dateNode.type, 'time', 'the publish date uses machine-readable time markup')
   assert.equal(dateNode.props.dateTime, '2026-01-02', 'the raw provider timestamp stays machine-readable')
@@ -1060,6 +1067,8 @@ assert.match(
   /"aria-label":"本轮引用 2 个网页 · 会话累计 2 个网页 · 主动抓取 2 个网页数据 · 查看搜索结果"/,
   'the entry names the counts and the panel action for screen readers',
 )
+assert.match(entryText, /wsl-entry-wrap/, 'the entry keeps its copy control outside the navigation button')
+assert.match(entryText, /复制来源/, 'the entry offers a Markdown source copy action')
 assert.match(entryText, /未引用/, 'uncited icons carry a localized tooltip')
 assert.doesNotMatch(entryText, /panel\.notCited/, 'no raw i18n key leaks into the UI')
 
@@ -1422,6 +1431,8 @@ assert.equal(findNode(panelElement, 'wsl-card-title').type, 'h3', 'turn titles a
 const sourcesList = findNode(panelElement, 'wsl-sources')
 assert.equal(sourcesList.type, 'ul', 'sources use list markup')
 assert.equal(sourcesList.props.role, 'list', 'list semantics survive flex layout')
+assert.ok(findNode(panelElement, 'wsl-sources-head'), 'the source list owns a copy action row')
+assert.match(JSON.stringify(panelElement), /复制来源/, 'the panel copies sources as Markdown')
 const fetchList = findNode(panelElement, 'wsl-fetch-list')
 assert.equal(fetchList.type, 'ul', 'fetched pages use list markup')
 const sourceMain = findNode(panelElement, 'wsl-source-main')

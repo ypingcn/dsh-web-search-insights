@@ -202,6 +202,11 @@ const originalFetch = globalThis.fetch
 afterEach(() => {
   cleanup()
   globalThis.fetch = originalFetch
+  try {
+    localStorage.clear()
+  } catch {
+    /* jsdom always exposes storage; keep the hook resilient */
+  }
 })
 
 test('quick search keeps results attributed through edits, loading, failure and cancellation', async () => {
@@ -1209,5 +1214,258 @@ test('the session view can reveal turns without network activity', async () => {
     view.queryAllByText(t('panel.noNetworkRecord')).length,
     0,
     'turning the switch off returns to the sparse view',
+  )
+})
+
+const failedStatsFixture = {
+  timeZone: 'Asia/Shanghai',
+  from: '2026-11-14',
+  to: '2026-11-20',
+  generatedAt: '2026-11-20T10:00:00.000Z',
+  coverage: { files: 1, unreadableFiles: 0, matchedRecords: 3, earliestDay: '2026-11-01' },
+  totals: { calls: 3, queries: 3, sessions: 1, failedCalls: 2, sources: 1 },
+  daily: [{ day: '2026-11-14', calls: 3, queries: 3, sessions: 1, failedCalls: 2, sources: 1 }],
+  keywords: {
+    queries: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh', count: 3 }] },
+    terms: { total: 3, distinct: 1, overflow: 0, items: [{ text: 'dsh', count: 3 }] },
+  },
+  fetch: {
+    calls: 2,
+    failedCalls: 1,
+    succeededCalls: 1,
+    failedRate: 0.5,
+    truncatedCalls: 0,
+    distinctHosts: 1,
+    statuses: [],
+    hosts: [],
+    errors: [],
+  },
+  hosts: [],
+}
+
+test('a failed log request can be retried from the error state', async () => {
+  let attempts = 0
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    attempts += 1
+    if (attempts === 1) throw new Error('offline')
+    return logResponse([], 0)
+  }
+  const view = await mount(configElement())
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
+  })
+  await act(async () => {})
+  assert.ok(
+    view.getAllByText(t('log.loadFailed', { message: 'offline' })).length > 0,
+    'the failure is visible',
+  )
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('log.retry') }))
+  })
+  await act(async () => {})
+  assert.equal(requests.length, 2, 'retry issues a fresh request')
+  assert.equal(view.queryByText(t('log.loadFailed', { message: 'offline' })), null)
+})
+
+test('failed count metrics drill into the log with prefilled filters', async () => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    if (String(url).includes('/stats')) return response({ ok: true, value: failedStatsFixture })
+    return logResponse([], 0)
+  }
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+
+  await act(async () => {
+    fireEvent.click(view.getByTitle(t('stats.drillFailed')))
+  })
+  let request = new URL(requests.filter((url) => url.includes('/logs')).at(-1), 'http://local.test')
+  assert.equal(request.searchParams.get('status'), 'failed')
+  assert.equal(request.searchParams.get('tool'), null)
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabFetch') }))
+  })
+  await act(async () => {
+    fireEvent.click(view.getByTitle(t('stats.drillFetchFailed')))
+  })
+  request = new URL(requests.filter((url) => url.includes('/logs')).at(-1), 'http://local.test')
+  assert.equal(request.searchParams.get('tool'), 'web_fetch')
+  assert.equal(request.searchParams.get('status'), 'failed')
+})
+
+test('quick results copy to the clipboard as a Markdown link list', async () => {
+  let copied = ''
+  const originalClipboard = navigator.clipboard
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text) => {
+        copied = text
+      },
+    },
+  })
+  globalThis.fetch = async () =>
+    response({
+      ok: true,
+      value: {
+        sources: [
+          { title: 'Alpha [docs]', url: 'https://alpha.test/a' },
+          { url: 'https://beta.test/b' },
+          { title: 'Gamma', url: 'https://gamma.test/a(b)' },
+        ],
+      },
+    })
+  try {
+    const view = await mount(
+      React.createElement(quickSlot.component, { t, sessionId: 'quick-copy' }),
+    )
+    await act(async () => {
+      fireEvent.change(view.getByRole('searchbox', { name: t('quick.inputLabel') }), {
+        target: { value: 'copy me' },
+      })
+    })
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: t('quick.search'), exact: true }))
+    })
+    await act(async () => {})
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: t('copy.results') }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    assert.equal(
+      copied,
+      [
+        '- [Alpha \\[docs\\]](https://alpha.test/a)',
+        '- [https://beta.test/b](https://beta.test/b)',
+        '- [Gamma](<https://gamma.test/a(b)>)',
+      ].join('\n'),
+    )
+    assert.ok(view.getByRole('button', { name: t('copy.copied') }), 'the button confirms the copy')
+  } finally {
+    if (originalClipboard === undefined) delete navigator.clipboard
+    else Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard })
+  }
+})
+
+test('statistics view and log filters survive remounts', async () => {
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats') ? response({ ok: true, value: failedStatsFixture }) : logResponse([], 0)
+
+  const first = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.click(first.getByRole('radio', { name: t('stats.range', { count: 7 }) }))
+  })
+  await act(async () => {
+    fireEvent.click(first.getByRole('tab', { name: t('stats.keywordsTitle') }))
+  })
+  first.unmount()
+
+  const second = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  assert.equal(
+    second.getByRole('radio', { name: t('stats.range', { count: 7 }) }).getAttribute('aria-checked'),
+    'true',
+    'the selected range is restored',
+  )
+  assert.equal(
+    second.getByRole('tab', { name: t('stats.keywordsTitle') }).getAttribute('aria-selected'),
+    'true',
+    'the active tab is restored',
+  )
+  await act(async () => {
+    fireEvent.click(second.getByRole('tab', { name: t('stats.tabLogs') }))
+  })
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.change(second.getByRole('combobox', { name: t('log.filterTool') }), {
+      target: { value: 'web_fetch' },
+    })
+  })
+  await act(async () => {})
+  second.unmount()
+
+  const third = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  assert.equal(
+    third.getByRole('tab', { name: t('stats.tabLogs') }).getAttribute('aria-selected'),
+    'true',
+    'the active tab still points at the log view',
+  )
+  assert.equal(
+    third.getByRole('combobox', { name: t('log.filterTool') }).value,
+    'web_fetch',
+    'the log tool filter is restored',
+  )
+})
+
+test('sidebar scope, source filter and grouping survive remounts', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  const data = {
+    v: 1,
+    session: { searches: 1, returned: 2, cited: 1, occurrences: 1, fetched: 0, fetchFailed: 0 },
+    turns: {
+      1: {
+        searchCalls: 1,
+        returned: 2,
+        cited: 1,
+        local: 1,
+        occurrences: 1,
+        queries: ['alpha'],
+        sourceCount: 2,
+        fetchCount: 0,
+        fetches: [],
+        failedFetchCount: 0,
+        failedFetches: [],
+        sources: [
+          { url: 'https://a.test/x', title: 'A', cited: true },
+          { url: 'https://b.test/y', title: 'B', cited: false },
+        ],
+      },
+    },
+  }
+  function Harness() {
+    return React.createElement(pane.component, {
+      useProjection: () => data,
+      useSessionTurns: () => [1],
+      useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+      t,
+    })
+  }
+  const first = await mount(React.createElement(Harness))
+  await act(async () => {
+    fireEvent.click(first.getByRole('radio', { name: t('panel.turnMode') }))
+  })
+  await act(async () => {
+    fireEvent.click(first.getByRole('radio', { name: t('panel.filterCited') }))
+  })
+  await act(async () => {
+    fireEvent.click(first.getByRole('button', { name: t('panel.groupByDomain') }))
+  })
+  first.unmount()
+
+  const second = await mount(React.createElement(Harness))
+  assert.equal(
+    second.getByRole('radio', { name: t('panel.turnMode') }).getAttribute('aria-checked'),
+    'true',
+    'the turn scope is restored',
+  )
+  assert.equal(
+    second.getByRole('radio', { name: t('panel.filterCited') }).getAttribute('aria-checked'),
+    'true',
+    'the source filter is restored',
+  )
+  assert.equal(
+    second.getByRole('button', { name: t('panel.groupByDomain') }).getAttribute('aria-pressed'),
+    'true',
+    'domain grouping is restored',
   )
 })
