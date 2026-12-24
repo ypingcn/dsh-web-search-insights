@@ -2450,6 +2450,76 @@ function exportStamp() {
   return new Date().toISOString().replace(/[:.]/gu, '-')
 }
 
+/** Stable column order for the daily statistics CSV export. */
+const STATS_CSV_COLUMNS = [
+  'type',
+  'from',
+  'to',
+  'time_zone',
+  'day',
+  'calls',
+  'queries',
+  'sessions',
+  'failed_calls',
+  'sources',
+]
+
+/**
+ * Quote one CSV cell and defuse spreadsheet formula injection.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function csvCell(value) {
+  if (value === undefined || value === null) return ''
+  let text = String(value)
+  if (/^[=+\-@\t\r]/u.test(text)) text = `'${text}`
+  if (/[",\r\n]/u.test(text)) text = `"${text.replace(/"/gu, '""')}"`
+  return text
+}
+
+/**
+ * Flatten the window totals and daily buckets into a spreadsheet-friendly CSV.
+ * The JSON snapshot remains the full-fidelity export.
+ *
+ * @param {Record<string, any>} value - shaped statistics result.
+ * @returns {string}
+ */
+function statsCsv(value) {
+  const totals = value.totals ?? {}
+  const rows = [STATS_CSV_COLUMNS.join(',')]
+  /** @param {string} type @param {string} day @param {Record<string, any>} bucket */
+  const push = (type, day, bucket) => {
+    rows.push(
+      [
+        type,
+        value.from,
+        value.to,
+        value.timeZone,
+        day,
+        bucket.calls,
+        bucket.queries,
+        bucket.sessions,
+        bucket.failedCalls,
+        bucket.sources,
+      ]
+        .map(csvCell)
+        .join(','),
+    )
+  }
+  push('total', '', {
+    calls: totals.calls,
+    queries: totals.queries,
+    sessions: totals.sessions,
+    failedCalls: totals.failedCalls,
+    sources: totals.sources,
+  })
+  for (const day of Array.isArray(value.daily) ? value.daily : []) {
+    push('day', day.day, day)
+  }
+  // The BOM keeps Excel from decoding UTF-8 CJK text as the local codepage.
+  return `\uFEFF${rows.join('\r\n')}\r\n`
+}
+
 /**
  * Build a cheap identity for the current log file set.
  *
@@ -2529,10 +2599,10 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
     const timeZone = resolveTimeZone(paramOf(request, 'tz'))
     const keywordFilter = normalizeKeywordFilter(paramOf(request, 'q'))
     const format = paramOf(request, 'format').trim()
-    if (format !== '' && format !== 'json') {
+    if (format !== '' && format !== 'json' && format !== 'csv') {
       sendJson(response, 400, {
         ok: false,
-        error: { code: 'INVALID_FORMAT', message: 'format must be json' },
+        error: { code: 'INVALID_FORMAT', message: 'format must be json or csv' },
       })
       return
     }
@@ -2650,6 +2720,19 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
         'content-disposition': `attachment; filename="web-search-stats-${exportStamp()}.json"`,
         'x-content-type-options': 'nosniff',
       })
+      return
+    }
+    if (format === 'csv') {
+      if (isClosed(response)) return
+      const body = statsCsv(value)
+      response.writeHead(200, {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': `attachment; filename="web-search-stats-${exportStamp()}.csv"`,
+        'cache-control': 'no-store',
+        'content-length': Buffer.byteLength(body),
+        'x-content-type-options': 'nosniff',
+      })
+      response.end(body)
       return
     }
     sendJson(response, 200, { ok: true, value })

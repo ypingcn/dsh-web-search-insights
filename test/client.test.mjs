@@ -333,6 +333,7 @@ assert.ok(quickView, 'quick-search conversation view must be registered')
 assert.equal(quickView.options.id, 'quick-search')
 assert.equal(quickView.options.order, 20)
 assert.equal(quickView.options.label(), '快速搜索')
+assert.equal(typeof quickView.options.inject, 'function', 'quick search injects the composer bridge')
 const quickElement = quickView.component({ t, sessionId: 'session-1' })
 const quickText = JSON.stringify(quickElement)
 assert.match(quickText, /快速搜索/)
@@ -369,6 +370,7 @@ assert.match(statsText, /正在统计/, 'the first render announces aggregation'
 assert.match(statsText, /"role":"status"/, 'statistics status text is announced')
 assert.match(statsText, /"aria-live":"polite"/, 'statistics status uses a polite live region')
 assert.equal(elementsOfType(statsElement, 'progress').length, 1, 'loading renders a progress control')
+assert.match(statsText, /wss-skeleton/, 'loading renders a skeleton instead of a bare spinner')
 assert.match(statsText, /wss-page/, 'the panel uses its own layout class')
 assert.equal(
   (statsText.match(/"role":"radiogroup"/g) ?? []).length,
@@ -499,6 +501,8 @@ assert.match(statsReadyText, /wss-metric-action/, 'the failure metric is a drill
 assert.match(statsReadyText, /查看失败调用日志/, 'the metric names its log destination')
 assert.match(statsReadyText, /查看失败的抓取日志/, 'the fetch failure metric names its log destination')
 assert.match(statsReadyText, /恢复默认筛选/, 'the statistics view offers a saved-preference reset')
+assert.match(statsReadyText, /导出 JSON/, 'the statistics view exports a JSON snapshot')
+assert.match(statsReadyText, /导出 CSV/, 'the statistics view exports daily CSV')
 assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
 assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
 assert.equal(
@@ -770,6 +774,11 @@ stateOverrides.set(30, 7)
 const statsEmptyText = JSON.stringify(statsPane.component({ t }))
 stateOverrides.clear()
 assert.match(statsEmptyText, /还没有可统计的搜索记录/, 'the empty state is explained')
+assert.match(
+  statsEmptyText,
+  /在任意会话的视图切换里打开「快速搜索」/,
+  'the empty state points at quick search',
+)
 assert.match(statsEmptyText, /查看日志/, 'the empty state still reaches the audit log')
 
 // Selecting the keyword tab flips the two panels instead of appending the

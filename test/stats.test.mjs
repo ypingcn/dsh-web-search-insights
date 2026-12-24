@@ -531,10 +531,17 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
     },
   }
   await route.handler(request, response, peer)
+  let payload
+  try {
+    payload = response.payload === '' ? null : JSON.parse(response.payload)
+  } catch {
+    payload = undefined
+  }
   return {
     status: response.status,
     headers: response.headers,
-    payload: response.payload === '' ? null : JSON.parse(response.payload),
+    payload,
+    text: response.payload,
   }
 }
 
@@ -612,7 +619,21 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(payload.daily.length, 7)
 }
 {
-  const { status, payload } = await get({ rawQuery: '?format=csv' })
+  const { status, headers, text, payload } = await get({ rawQuery: '?days=7&format=csv' })
+  assert.equal(status, 200)
+  assert.match(headers['content-type'], /^text\/csv/)
+  assert.match(headers['content-disposition'], /^attachment; filename="web-search-stats-.*\.csv"$/)
+  assert.equal(payload, undefined, 'a CSV snapshot is not JSON')
+  const lines = text.replace(/^\uFEFF/, '').trim().split('\r\n')
+  assert.equal(
+    lines[0],
+    'type,from,to,time_zone,day,calls,queries,sessions,failed_calls,sources',
+  )
+  assert.ok(lines[1].startsWith('total,'), 'the window total is the first row')
+  assert.equal(lines.length, 9, 'one header + one total + seven days')
+}
+{
+  const { status, payload } = await get({ rawQuery: '?format=xml' })
   assert.equal(status, 400)
   assert.equal(payload.error.code, 'INVALID_FORMAT')
 }

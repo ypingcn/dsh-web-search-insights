@@ -1345,6 +1345,10 @@ test('quick results copy to the clipboard as a Markdown link list', async () => 
       ].join('\n'),
     )
     assert.ok(view.getByRole('button', { name: t('copy.copied') }), 'the button confirms the copy')
+    assert.ok(
+      view.getAllByRole('status').some((node) => node.textContent === t('copy.copied')),
+      'the copy result is announced through a live region',
+    )
   } finally {
     if (originalClipboard === undefined) delete navigator.clipboard
     else Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard })
@@ -1522,5 +1526,173 @@ test('restoring default filters clears saved preferences and resets the statisti
     view.getByRole('combobox', { name: t('log.filterTool') }).value,
     '',
     'the log tool filter returns to all tools',
+  )
+})
+
+test('quick search remembers the limit, removes single history entries and uses the composer', async () => {
+  globalThis.fetch = async () => response({ ok: true, value: { sources: [] } })
+  const inserted = []
+  const view = await mount(
+    React.createElement(quickSlot.component, {
+      t,
+      sessionId: 'quick-limit-a',
+      insertIntoComposer: (text) => {
+        inserted.push(text)
+        return 'applied'
+      },
+    }),
+  )
+  await act(async () => {
+    fireEvent.change(view.getByRole('combobox', { name: t('quick.limit') }), {
+      target: { value: '5' },
+    })
+  })
+  await act(async () => {
+    fireEvent.change(view.getByRole('searchbox', { name: t('quick.inputLabel') }), {
+      target: { value: 'alpha' },
+    })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('quick.search'), exact: true }))
+  })
+  await act(async () => {})
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('quick.toComposer') }))
+  })
+  assert.deepEqual(inserted, ['alpha'], 'the composer receives the current keyword')
+  assert.ok(
+    view.getAllByRole('status').some((node) =>
+      node.textContent.includes(t('quick.composerAdded', { query: 'alpha' })),
+    ),
+    'the composer result is announced',
+  )
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: `${t('quick.history')} (1)` }))
+  })
+  await act(async () => {
+    fireEvent.click(
+      view.getByRole('button', { name: t('quick.removeHistory', { query: 'alpha' }) }),
+    )
+  })
+  assert.equal(
+    localStorage.getItem('dsh.web-search-insights.quick-search.history'),
+    '[]',
+    'one history entry can be removed without clearing the rest',
+  )
+  view.unmount()
+
+  const second = await mount(
+    React.createElement(quickSlot.component, { t, sessionId: 'quick-limit-b' }),
+  )
+  assert.equal(
+    second.getByRole('combobox', { name: t('quick.limit') }).value,
+    '5',
+    'a new session starts with the last chosen limit',
+  )
+})
+
+test('statistics exports link to the current window and filter', async () => {
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats') ? response({ ok: true, value: failedStatsFixture }) : logResponse([], 0)
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+
+  const jsonHref = view.getByRole('link', { name: t('stats.exportJson') }).getAttribute('href')
+  const csvHref = view.getByRole('link', { name: t('stats.exportCsv') }).getAttribute('href')
+  const jsonUrl = new URL(jsonHref, 'http://local.test')
+  const csvUrl = new URL(csvHref, 'http://local.test')
+  assert.equal(jsonUrl.pathname, '/api/dsh-web-search-insights/stats')
+  assert.equal(jsonUrl.searchParams.get('days'), '30')
+  assert.equal(jsonUrl.searchParams.get('format'), 'json')
+  assert.equal(csvUrl.searchParams.get('format'), 'csv')
+})
+
+test('empty statistics and log views point at the next step', async () => {
+  const emptyStats = {
+    ...failedStatsFixture,
+    totals: { calls: 0, queries: 0, sessions: 0, failedCalls: 0, sources: 0 },
+    daily: [],
+    keywords: {
+      queries: { total: 0, distinct: 0, overflow: 0, items: [] },
+      terms: { total: 0, distinct: 0, overflow: 0, items: [] },
+    },
+    fetch: {
+      ...failedStatsFixture.fetch,
+      calls: 0,
+      failedCalls: 0,
+      succeededCalls: 0,
+      failedRate: 0,
+      distinctHosts: 0,
+    },
+    hosts: [],
+  }
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats') ? response({ ok: true, value: emptyStats }) : logResponse([], 0)
+  const statsView = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  assert.ok(statsView.getByText(t('stats.emptyHint')), 'the empty statistics view names quick search')
+  statsView.unmount()
+
+  const logView = await mount(configElement())
+  await act(async () => {
+    fireEvent.click(logView.getByRole('button', { name: t('log.open') }))
+  })
+  await act(async () => {})
+  assert.ok(logView.getByText(t('log.emptyHint')), 'an empty log explains how records are produced')
+  await act(async () => {
+    fireEvent.change(logView.getByRole('combobox', { name: t('log.filterTool') }), {
+      target: { value: 'web_fetch' },
+    })
+  })
+  await act(async () => {})
+  assert.ok(logView.getByText(t('log.noMatchesHint')), 'a filtered empty log suggests clearing filters')
+})
+
+test('the sidebar can focus failed fetches', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  const data = {
+    v: 1,
+    session: { searches: 1, returned: 1, cited: 1, occurrences: 1, fetched: 1, fetchFailed: 1 },
+    turns: {
+      1: {
+        searchCalls: 1,
+        returned: 1,
+        cited: 1,
+        local: 1,
+        occurrences: 1,
+        queries: ['alpha'],
+        sourceCount: 1,
+        fetchCount: 1,
+        fetches: [{ url: 'https://ok.test/a', statusCode: 200 }],
+        failedFetchCount: 1,
+        failedFetches: [{ url: 'https://bad.test/x' }],
+        sources: [{ url: 'https://a.test/x', title: 'A', cited: true }],
+      },
+    },
+  }
+  function Harness() {
+    return React.createElement(pane.component, {
+      useProjection: () => data,
+      useSessionTurns: () => [1],
+      useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+      t,
+    })
+  }
+  const view = await mount(React.createElement(Harness))
+  const filter = view.getByRole('radio', { name: t('panel.filterFailed') })
+  assert.notEqual(filter.getAttribute('aria-disabled'), 'true')
+  await act(async () => {
+    fireEvent.click(filter)
+  })
+  assert.deepEqual(
+    view.getAllByRole('link').map((link) => link.getAttribute('href')),
+    ['https://bad.test/x'],
+    'only the failed fetch remains visible',
   )
 })
