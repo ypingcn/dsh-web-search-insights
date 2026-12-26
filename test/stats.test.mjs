@@ -172,6 +172,28 @@ assert.equal(utcByDay['2026-01-01'].queries, 3)
 assert.equal(utcByDay['2026-01-02'].calls, 1)
 assert.equal(utc.daily.length, 7)
 
+// --- Duplicate queries and fetches ---
+assert.equal(shanghai.duplicates.queries.total, 4)
+assert.equal(shanghai.duplicates.queries.redundant, 1)
+assert.deepEqual(shanghai.duplicates.queries.items, [{ text: 'Alpha', count: 2 }])
+assert.equal(shanghai.duplicates.fetches.total, 1)
+assert.equal(shanghai.duplicates.fetches.redundant, 0)
+assert.deepEqual(shanghai.duplicates.fetches.items, [])
+
+// --- Explicit inclusive date range ---
+const customRange = await aggregateLogs([logFile, rotatedFile], {
+  from: '2026-01-02',
+  to: '2026-01-02',
+  timeZone: 'Asia/Shanghai',
+  now,
+})
+assert.equal(customRange.from, '2026-01-02')
+assert.equal(customRange.to, '2026-01-02')
+assert.deepEqual(customRange.daily.map((entry) => entry.day), ['2026-01-02'])
+assert.equal(customRange.totals.calls, 3)
+assert.equal(customRange.totals.failedCalls, 1)
+assert.equal(customRange.fetch.calls, 1)
+
 // --- Keyword modes ---
 assert.deepEqual(shanghai.keywords.queries.items, [
   { text: 'Alpha', count: 2 },
@@ -633,6 +655,35 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
   assert.equal(lines.length, 9, 'one header + one total + seven days')
 }
 {
+  const rangeFile = join(tmpDir, 'range.jsonl')
+  await writeFile(
+    rangeFile,
+    jsonl([
+      search('2026-02-01T12:00:00.000Z', ['Range one'], { sessionId: 'range-1', sourceCount: 1 }),
+      search('2026-02-03T12:00:00.000Z', ['Range three'], { sessionId: 'range-2', sourceCount: 2 }),
+    ]),
+  )
+  const previous = activeFile
+  activeFile = rangeFile
+  try {
+    const { status, payload } = await get({
+      rawQuery: '?from=2026-02-01&to=2026-02-01&tz=UTC',
+    })
+    assert.equal(status, 200)
+    assert.equal(payload.value.from, '2026-02-01')
+    assert.equal(payload.value.to, '2026-02-01')
+    assert.deepEqual(payload.value.daily.map((entry) => entry.day), ['2026-02-01'])
+    assert.equal(payload.value.totals.calls, 1)
+  } finally {
+    activeFile = previous
+  }
+}
+{
+  const { status, payload } = await get({ rawQuery: '?from=2026-02-01' })
+  assert.equal(status, 400)
+  assert.equal(payload.error.code, 'INVALID_RANGE')
+}
+{
   const { status, payload } = await get({ rawQuery: '?format=xml' })
   assert.equal(status, 400)
   assert.equal(payload.error.code, 'INVALID_FORMAT')
@@ -734,10 +785,11 @@ async function get({ days, tz, refresh, rawQuery, headers, remoteAddress, method
 {
   await new Promise((resolve) => setTimeout(resolve, 700))
   const sidecar = JSON.parse(await readFile(routeFile + '.stats-index.json', 'utf8'))
-  assert.equal(sidecar.v, 2)
+  assert.equal(sidecar.v, 3)
   assert.equal(typeof sidecar.windowKey, 'string')
   assert.ok(sidecar.state.totals.calls >= 3)
   assert.ok(Array.isArray(sidecar.state.buckets))
+  assert.ok(Array.isArray(sidecar.state.fetchUrlMap), 'fetch URL counts persist for duplicate analysis')
 }
 
 // --- A cold scan never marks bytes it did not fold as consumed ---

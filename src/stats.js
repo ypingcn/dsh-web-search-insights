@@ -142,6 +142,7 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchStatuses
  * @property {Map<string, number>} fetchHosts
  * @property {Map<string, number>} fetchErrors
+ * @property {Map<string, { url: string, count: number }>} fetchUrlMap
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
  * @property {Map<string, { calls: number, failed: number, ms: number, timed: number, lastSeen: number }>} hostFetchDetail
@@ -189,6 +190,7 @@ const CACHE_MAX_ENTRIES = 8
  * @property {Map<string, number>} fetchStatuses
  * @property {Map<string, number>} fetchHosts
  * @property {Map<string, number>} fetchErrors
+ * @property {Map<string, { url: string, count: number }>} fetchUrlMap
  * @property {number} searchTruncated
  * @property {Map<string, number>} sourceHosts
  * @property {Map<string, { calls: number, failed: number, ms: number, timed: number, lastSeen: number }>} hostFetchDetail
@@ -271,6 +273,10 @@ const CACHE_MAX_ENTRIES = 8
  *     window: { cited: number, returned: number, rate: number },
  *   },
  * }} quality
+ * @property {{
+ *   queries: { total: number, distinct: number, redundant: number, items: Array<{ text: string, count: number }> },
+ *   fetches: { total: number, distinct: number, redundant: number, items: Array<{ url: string, count: number }> },
+ * }} duplicates
  * @property {Array<{
  *   host: string,
  *   appearances: number,
@@ -670,6 +676,43 @@ export function buildDayWindow(timeZone, days, now) {
   return labels
 }
 
+/**
+ * Continuous day labels for an explicit inclusive local-date range.
+ *
+ * @param {string} from - `YYYY-MM-DD`.
+ * @param {string} to - `YYYY-MM-DD`.
+ * @returns {string[]} oldest-first labels, empty when either date is invalid.
+ */
+export function buildDayRange(from, to) {
+  if (!isDayString(from) || !isDayString(to) || from > to) return []
+  const [fromYear, fromMonth, fromDay] = from.split('-').map(Number)
+  const [toYear, toMonth, toDay] = to.split('-').map(Number)
+  const end = Date.UTC(toYear, toMonth - 1, toDay)
+  /** @type {string[]} */
+  const labels = []
+  for (let time = Date.UTC(fromYear, fromMonth - 1, fromDay); time <= end; time += 86_400_000) {
+    const date = new Date(time)
+    labels.push(`${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`)
+  }
+  return labels
+}
+
+/**
+ * Validate one strict `YYYY-MM-DD` calendar day.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isDayString(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  )
+}
+
 /** Clamp a raw `days` value into the accepted range. */
 /**
  * @param {string | number | undefined} value
@@ -967,6 +1010,19 @@ function foldFetch(record, state) {
     state.fetchEarliestTs = ts
   }
   state.fetchCalls += 1
+  const fetchUrl =
+    typeof record.url === 'string' && record.url !== ''
+      ? record.url
+      : typeof record.finalUrl === 'string'
+        ? record.finalUrl
+        : ''
+  if (fetchUrl !== '') {
+    const current = state.fetchUrlMap.get(fetchUrl)
+    if (current !== undefined) current.count += 1
+    else if (state.fetchUrlMap.size < STATS_MAX_KEYWORDS) {
+      state.fetchUrlMap.set(fetchUrl, { url: fetchUrl, count: 1 })
+    }
+  }
   if (record.ok === false) state.fetchFailed += 1
   if (record.truncated === true) state.fetchTruncated += 1
   const duration = callDuration(record)
@@ -1254,6 +1310,7 @@ function createScanState(timeZone, labels, maxKeywords) {
     fetchStatuses: new Map(),
     fetchHosts: new Map(),
     fetchErrors: new Map(),
+    fetchUrlMap: new Map(),
     searchTruncated: 0,
     sourceHosts: new Map(),
     hostFetchDetail: new Map(),
@@ -1319,6 +1376,7 @@ function finalizeStatsState(state, fileCount, meta) {
     fetchStatuses: state.fetchStatuses,
     fetchHosts: state.fetchHosts,
     fetchErrors: state.fetchErrors,
+    fetchUrlMap: state.fetchUrlMap,
     searchTruncated: state.searchTruncated,
     sourceHosts: state.sourceHosts,
     hostFetchDetail: state.hostFetchDetail,
@@ -1402,6 +1460,7 @@ function stateFromCore(core) {
     fetchStatuses: core.fetchStatuses,
     fetchHosts: core.fetchHosts,
     fetchErrors: core.fetchErrors,
+    fetchUrlMap: core.fetchUrlMap ?? new Map(),
     searchTruncated: core.searchTruncated,
     sourceHosts: core.sourceHosts,
     hostFetchDetail: core.hostFetchDetail ?? new Map(),
@@ -1470,6 +1529,13 @@ function mergeCoreIntoState(state, core) {
   for (const [key, count] of core.fetchStatuses) state.fetchStatuses.set(key, (state.fetchStatuses.get(key) ?? 0) + count)
   for (const [key, count] of core.fetchHosts) state.fetchHosts.set(key, (state.fetchHosts.get(key) ?? 0) + count)
   for (const [key, count] of core.fetchErrors) state.fetchErrors.set(key, (state.fetchErrors.get(key) ?? 0) + count)
+  for (const [url, entry] of core.fetchUrlMap ?? []) {
+    const existing = state.fetchUrlMap.get(url)
+    if (existing !== undefined) existing.count += entry.count ?? 0
+    else if (state.fetchUrlMap.size < STATS_MAX_KEYWORDS) {
+      state.fetchUrlMap.set(url, { url: entry.url ?? url, count: entry.count ?? 0 })
+    }
+  }
   state.searchTruncated += core.searchTruncated
   for (const [host, count] of core.sourceHosts) state.sourceHosts.set(host, (state.sourceHosts.get(host) ?? 0) + count)
   for (const [host, detail] of core.hostFetchDetail ?? []) {
@@ -1517,8 +1583,8 @@ function mergeCoreIntoState(state, core) {
  * shape time, so changing `q` never rescans the log.
  *
  * @param {string[]} files - log paths, oldest first.
- * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number }} [options] -
- *   window, timezone, clock, and the distinct-key cap (tests lower it).
+ * @param {{ days?: number, from?: string, to?: string, timeZone?: string, now?: number, maxKeywords?: number }} [options] -
+ *   window (or explicit inclusive dates), timezone, clock, and the distinct-key cap (tests lower it).
  * @returns {Promise<AggregateInput>} unfiltered aggregate.
  */
 export async function aggregateStatsCore(files, options = {}) {
@@ -1532,7 +1598,11 @@ export async function aggregateStatsCore(files, options = {}) {
       ? options.maxKeywords
       : STATS_MAX_KEYWORDS
 
-  const labels = buildDayWindow(timeZone, days, now)
+  const range =
+    typeof options.from === 'string' && typeof options.to === 'string'
+      ? buildDayRange(options.from, options.to)
+      : []
+  const labels = range.length > 0 ? range : buildDayWindow(timeZone, days, now)
   const state = createScanState(timeZone, labels, maxKeywords)
   /** @type {Record<string, number>} */
   const scannedOffsets = {}
@@ -1564,6 +1634,7 @@ function estimateCoreBytes(core) {
   bytes += core.fetchStatuses.size * 80
   bytes += core.fetchHosts.size * 80
   bytes += core.fetchErrors.size * 80
+  bytes += (core.fetchUrlMap?.size ?? 0) * 80
   bytes += core.sourceHosts.size * 80
   bytes += (core.hostFetchDetail?.size ?? 0) * 96
   bytes += (core.hostLastSeen?.size ?? 0) * 48
@@ -1649,7 +1720,7 @@ async function readIncrementalDelta(file, offset, state) {
  *
  * @param {string} file
  * @param {number} offset
- * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number }} [options]
+ * @param {{ days?: number, from?: string, to?: string, timeZone?: string, now?: number, maxKeywords?: number }} [options]
  * @returns {Promise<{ core: AggregateInput, stamp: { size: number, mtimeMs: number, ino: number, offset: number } } | undefined>}
  */
 export async function scanDeltaStatsCore(file, offset, options = {}) {
@@ -1662,7 +1733,11 @@ export async function scanDeltaStatsCore(file, offset, options = {}) {
     options.maxKeywords > 0
       ? options.maxKeywords
       : STATS_MAX_KEYWORDS
-  const labels = buildDayWindow(timeZone, days, now)
+  const range =
+    typeof options.from === 'string' && typeof options.to === 'string'
+      ? buildDayRange(options.from, options.to)
+      : []
+  const labels = range.length > 0 ? range : buildDayWindow(timeZone, days, now)
   const state = createScanState(timeZone, labels, maxKeywords)
   const stamp = await readIncrementalDelta(file, offset, state)
   if (stamp === undefined) return undefined
@@ -1704,7 +1779,7 @@ async function stampFiles(files) {
  */
 function serializeIncremental(windowKey, entry) {
   return {
-    v: 2,
+    v: 3,
     windowKey,
     timeZone: entry.timeZone,
     days: entry.days,
@@ -1734,6 +1809,7 @@ function serializeIncremental(windowKey, entry) {
       fetchStatuses: [...entry.state.fetchStatuses.entries()],
       fetchHosts: [...entry.state.fetchHosts.entries()],
       fetchErrors: [...entry.state.fetchErrors.entries()],
+      fetchUrlMap: [...entry.state.fetchUrlMap.entries()],
       searchTruncated: entry.state.searchTruncated,
       sourceHosts: [...entry.state.sourceHosts.entries()],
       hostFetchDetail: [...entry.state.hostFetchDetail.entries()],
@@ -1760,7 +1836,7 @@ function serializeIncremental(windowKey, entry) {
  * @returns {IncrementalState | undefined}
  */
 function deserializeIncremental(data, windowKey) {
-  if (data === null || typeof data !== 'object' || data.v !== 2 || data.windowKey !== windowKey) {
+  if (data === null || typeof data !== 'object' || data.v !== 3 || data.windowKey !== windowKey) {
     return undefined
   }
   const raw = data.state
@@ -1809,6 +1885,7 @@ function deserializeIncremental(data, windowKey) {
     fetchStatuses: new Map(Array.isArray(raw.fetchStatuses) ? raw.fetchStatuses : []),
     fetchHosts: new Map(Array.isArray(raw.fetchHosts) ? raw.fetchHosts : []),
     fetchErrors: new Map(Array.isArray(raw.fetchErrors) ? raw.fetchErrors : []),
+    fetchUrlMap: new Map(Array.isArray(raw.fetchUrlMap) ? raw.fetchUrlMap : []),
     searchTruncated: raw.searchTruncated ?? 0,
     sourceHosts: new Map(Array.isArray(raw.sourceHosts) ? raw.sourceHosts : []),
     hostFetchDetail: new Map(Array.isArray(raw.hostFetchDetail) ? raw.hostFetchDetail : []),
@@ -2040,7 +2117,7 @@ async function updateIncremental(entry, files, timeZone, days, labels, now) {
 /** Run the cold aggregate in a worker, falling back when workers are unavailable. */
 /**
  * @param {string[]} files
- * @param {{ days: number, timeZone: string, now: number }} options
+ * @param {{ days?: number, from?: string, to?: string, timeZone: string, now: number }} options
  * @returns {Promise<AggregateInput | undefined>}
  */
 async function runStatsCoreInWorker(files, options) {
@@ -2159,8 +2236,8 @@ async function runStatsDeltaInWorker(jobs, options) {
  * Fold every log file into the public statistics payload.
  *
  * @param {string[]} files - log paths, oldest first.
- * @param {{ days?: number, timeZone?: string, now?: number, maxKeywords?: number, keywordFilter?: string }} [options] -
- *   window, timezone, clock, distinct-key cap (tests lower it), and an optional
+ * @param {{ days?: number, from?: string, to?: string, timeZone?: string, now?: number, maxKeywords?: number, keywordFilter?: string }} [options] -
+ *   window (or explicit inclusive dates), timezone, clock, distinct-key cap (tests lower it), and an optional
  *   keyword filter applied to the full retained keyword table.
  * @returns {Promise<AggregateResult>} statistics payload.
  */
@@ -2184,6 +2261,31 @@ function rankCounts(map, limit) {
       )
     })
     .slice(0, limit)
+}
+
+/**
+ * Summarize keys that appear more than once in a counted map.
+ *
+ * @param {Map<string, { count: number, text?: string, url?: string }>} map
+ * @param {number} top
+ * @param {(entry: { count: number, text?: string, url?: string }) => any} toItem
+ * @returns {{ distinct: number, redundant: number, items: any[] }}
+ */
+function duplicateSummary(map, top, toItem) {
+  const items = []
+  let redundant = 0
+  for (const entry of map.values()) {
+    if (entry.count > 1) {
+      redundant += entry.count - 1
+      items.push(entry)
+    }
+  }
+  items.sort(
+    (left, right) =>
+      right.count - left.count ||
+      String(left.url ?? left.text).localeCompare(String(right.url ?? right.text)),
+  )
+  return { distinct: map.size, redundant, items: items.slice(0, top).map(toItem) }
 }
 
 /**
@@ -2289,6 +2391,22 @@ function shapeResult(result) {
   const hasWindowKeys = result.windowSourceKeys.size > 0 || result.windowCitedKeys.size > 0
   const windowCited = hasWindowKeys ? result.windowCitedKeys.size : result.turnCited
   const windowReturned = hasWindowKeys ? result.windowSourceKeys.size : result.turnReturned
+  const duplicates = {
+    queries: {
+      total: result.queryTotal,
+      ...duplicateSummary(result.queryMap, 10, (entry) => ({
+        text: entry.text,
+        count: entry.count,
+      })),
+    },
+    fetches: {
+      total: result.fetchCalls,
+      ...duplicateSummary(result.fetchUrlMap ?? new Map(), 10, (entry) => ({
+        url: entry.url,
+        count: entry.count,
+      })),
+    },
+  }
   return {
     keywordFilter: result.keywordFilter,
     timeZone: result.timeZone,
@@ -2360,6 +2478,7 @@ function shapeResult(result) {
       },
     },
     hosts: shapeHosts(result),
+    duplicates,
     quality: {
       funnel: {
         searches: result.totals.calls,
@@ -2598,6 +2717,33 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
     const days = clampDays(paramOf(request, 'days') || undefined)
     const timeZone = resolveTimeZone(paramOf(request, 'tz'))
     const keywordFilter = normalizeKeywordFilter(paramOf(request, 'q'))
+    const rawFrom = paramOf(request, 'from').trim()
+    const rawTo = paramOf(request, 'to').trim()
+    let from = isDayString(rawFrom) ? rawFrom : ''
+    let to = isDayString(rawTo) ? rawTo : ''
+    if (rawFrom !== '' || rawTo !== '') {
+      if (from === '' || to === '') {
+        sendJson(response, 400, {
+          ok: false,
+          error: { code: 'INVALID_RANGE', message: 'from and to must both be valid YYYY-MM-DD dates' },
+        })
+        return
+      }
+      if (from > to) {
+        const swap = from
+        from = to
+        to = swap
+      }
+      const length = buildDayRange(from, to).length
+      if (length === 0 || length > STATS_MAX_DAYS) {
+        sendJson(response, 400, {
+          ok: false,
+          error: { code: 'INVALID_RANGE', message: `range must be at most ${STATS_MAX_DAYS} days` },
+        })
+        return
+      }
+    }
+    const customRange = from !== '' && to !== ''
     const format = paramOf(request, 'format').trim()
     if (format !== '' && format !== 'json' && format !== 'csv') {
       sendJson(response, 400, {
@@ -2610,8 +2756,10 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
     const files = await listLogFiles(activeFile)
     const signature = await signatureOf(files)
     const now = Date.now()
-    const labels = buildDayWindow(timeZone, days, now)
-    const windowKey = `${days}|${timeZone}|${labels[0]}|${labels[labels.length - 1]}`
+    const labels = customRange ? buildDayRange(from, to) : buildDayWindow(timeZone, days, now)
+    const windowKey = customRange
+      ? `range|${timeZone}|${from}|${to}`
+      : `${days}|${timeZone}|${labels[0]}|${labels[labels.length - 1]}`
     const persistKey = activeFile + '|' + windowKey
     // The filter is applied after the scan: changing q reuses the same core.
     const key = `${windowKey}|${signature}`
@@ -2631,6 +2779,21 @@ async function handleStats(getFile, connection, isEnabled, getWriterHealth, requ
       if (pending === undefined) {
         pending = (async () => {
           let result
+          if (customRange) {
+            await acquireScanSlot()
+            try {
+              result = await withWindowLock(windowKey, async () => {
+                if (refresh) lastForcedRefreshAt = Date.now()
+                const cold = await runStatsCoreInWorker(files, { from, to, timeZone, now })
+                if (cold !== undefined) return cold
+                return aggregateStatsCore(files, { from, to, timeZone, now })
+              })
+            } finally {
+              releaseScanSlot()
+            }
+            remember(key, result)
+            return result
+          }
           if (!refresh && !incrementalCache.has(windowKey) && !persistentLoaded.has(persistKey)) {
             persistentLoaded.add(persistKey)
             const persisted = await loadPersistedIncremental(activeFile, windowKey)
