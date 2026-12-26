@@ -230,9 +230,12 @@ function buildFilter(request) {
     to = swap
   }
   const host = normalizeHost(paramOf(request, 'host'))
+  const session = paramOf(request, 'session').trim().slice(0, 200)
+  const rawTurn = paramOf(request, 'turn').trim()
+  const turn = /^\d+$/u.test(rawTurn) ? Number(rawTurn) : undefined
   const timeZone = resolveTimeZone(paramOf(request, 'tz'))
   const dayOf = from !== '' || to !== '' ? dayFormatter(timeZone) : undefined
-  return { q, tool, status, from, to, host, timeZone, dayOf }
+  return { q, tool, status, from, to, host, session, turn, timeZone, dayOf }
 }
 
 /**
@@ -247,6 +250,8 @@ function filterEcho(filter) {
     from: filter.from,
     to: filter.to,
     host: filter.host,
+    session: filter.session,
+    turn: filter.turn,
     timeZone: filter.timeZone,
   }
 }
@@ -301,6 +306,8 @@ function filterKey(filter) {
     filter.from,
     filter.to,
     filter.host,
+    filter.session,
+    filter.turn === undefined ? '' : String(filter.turn),
     filter.timeZone,
   ].join('\u0000')
 }
@@ -842,6 +849,8 @@ function recordMatches(record, filter) {
     if (filter.to !== '' && day > filter.to) return false
   }
   if (filter.host !== '' && !recordHostMatches(record, filter.host)) return false
+  if (filter.session !== '' && record.sessionId !== filter.session) return false
+  if (filter.turn !== undefined && record.turn !== filter.turn) return false
   return filter.q === '' || recordMatchesKeyword(record, filter.q)
 }
 

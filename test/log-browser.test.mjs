@@ -53,9 +53,9 @@ const tmpDir = join(tmpdir(), `dsh-log-browser-${process.pid}`)
 const logFile = join(tmpDir, 'audit.jsonl')
 
 /** One trusted GET against the route. Returns the parsed payload. */
-async function get({ q, tool, status, from, to, host, tz, offset, limit, headers, remoteAddress, method = 'GET', url, peer } = {}) {
+async function get({ q, tool, status, from, to, host, session, turn, tz, offset, limit, headers, remoteAddress, method = 'GET', url, peer } = {}) {
   const params = new URLSearchParams()
-  const filters = { q, tool, status, from, to, host, tz }
+  const filters = { q, tool, status, from, to, host, session, turn, tz }
   for (const [key, value] of Object.entries(filters)) {
     if (value !== undefined) params.set(key, String(value))
   }
@@ -131,6 +131,8 @@ const records = [
     rootCallId: 'r1',
     queries: ['react hooks'],
     ok: true,
+    sessionId: 'session-a',
+    turn: 1,
     sourceCount: 2,
     sources: [
       { url: 'https://react.dev/hooks', title: 'React Hooks' },
@@ -145,6 +147,8 @@ const records = [
     rootCallId: 'r1',
     url: 'https://react.dev/hooks',
     ok: true,
+    sessionId: 'session-a',
+    turn: 2,
     statusCode: 200,
   },
   {
@@ -155,6 +159,8 @@ const records = [
     rootCallId: 'r2',
     queries: ['node fs stream'],
     ok: false,
+    sessionId: 'session-b',
+    turn: 1,
     error: { name: 'Error', message: 'provider exploded', code: 'WEB_PROVIDER_ERROR' },
   },
   {
@@ -521,6 +527,19 @@ assert.equal(route.path, LOG_BROWSER_PATH)
   assert.deepEqual(pasted.payload.value.records.map((record) => record.callId), ['c1'])
   const none = await get({ host: 'missing.test' })
   assert.equal(none.payload.value.total, 0)
+}
+
+// Session and turn narrow the list independently and together.
+{
+  const session = await get({ session: 'session-a' })
+  assert.equal(session.status, 200)
+  assert.deepEqual(session.payload.value.records.map((record) => record.callId), ['c2', 'c1'])
+  assert.equal(session.payload.value.filters.session, 'session-a')
+  const turn = await get({ turn: 1 })
+  assert.deepEqual(turn.payload.value.records.map((record) => record.callId), ['c3', 'c1'])
+  assert.equal(turn.payload.value.filters.turn, 1)
+  const both = await get({ session: 'session-a', turn: 1 })
+  assert.deepEqual(both.payload.value.records.map((record) => record.callId), ['c1'])
 }
 
 // A parent domain also matches its subdomains, but only on a dot boundary.
