@@ -1878,6 +1878,7 @@ test('the sidebar navigates turns and shows fetch duration and failures', async 
         fetches: [{ url: 'https://ok.test/a', statusCode: 200, durationMs: 80 }],
         failedFetchCount: 1,
         failedFetches: [{ url: 'https://bad.test/x', durationMs: 120, error: 'timeout' }],
+        sources: [{ url: 'https://a.test/x', title: 'A', cited: true }],
       }),
       3: turn(3),
     },
@@ -1903,6 +1904,9 @@ test('the sidebar navigates turns and shows fetch duration and failures', async 
   assert.ok(view.getByText('timeout'), 'the failed fetch shows its reason inline')
   assert.ok(view.getByText('120 ms'), 'the failed fetch shows its duration inline')
   assert.ok(view.getByText('80 ms'), 'the successful fetch shows its duration inline')
+  const copy = view.getByRole('button', { name: t('copy.sources') })
+  assert.ok(copy.closest('.wsl-card-tail'), 'the source copy action lives in the card header')
+  assert.equal(view.container.querySelector('.wsl-sources-head'), null, 'no separate body row remains')
   await act(async () => {
     fireEvent.click(view.getByRole('button', { name: t('panel.nextTurn') }))
   })
