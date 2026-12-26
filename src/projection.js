@@ -47,6 +47,8 @@ const MAX_TEXT = 64 * 1024
  * @property {string} key
  * @property {string} url
  * @property {number} [statusCode]
+ * @property {number} [durationMs]
+ * @property {string} [error]
  */
 
 /**
@@ -71,6 +73,7 @@ const MAX_TEXT = 64 * 1024
  * @property {string[]} queries
  * @property {string} url
  * @property {boolean} done
+ * @property {number} [time]
  */
 
 /**
@@ -112,9 +115,9 @@ const MAX_TEXT = 64 * 1024
  * @property {number} occurrences
  * @property {string[]} queries
  * @property {number} fetchCount
- * @property {Array<{ url: string, statusCode?: number }>} fetches
+ * @property {Array<{ url: string, statusCode?: number, durationMs?: number }>} fetches
  * @property {number} failedFetchCount
- * @property {Array<{ url: string }>} failedFetches
+ * @property {Array<{ url: string, durationMs?: number, error?: string }>} failedFetches
  * @property {number} sourceCount
  * @property {Array<{
  *   url: string,
@@ -364,6 +367,7 @@ function apply(state, event) {
           queries: parseQueries(data.arguments),
           url: parseFetchUrl(data.arguments),
           done: false,
+          ...(typeof event.time === 'number' ? { time: event.time } : {}),
         },
       }
       const ids = Object.keys(calls)
@@ -391,6 +395,10 @@ function apply(state, event) {
         return { ...state, calls }
       }
       const calls = { ...state.calls, [callId]: { ...call, done: true } }
+      const durationMs =
+        typeof call.time === 'number' && typeof event.time === 'number'
+          ? Math.max(0, event.time - call.time)
+          : undefined
 
       if (call.name === 'web_fetch') {
         if (data.message?.isError === true || data.error !== undefined) {
@@ -404,7 +412,27 @@ function apply(state, event) {
             failedFetches.length < MAX_SOURCES_PER_TURN &&
             !failedFetches.some((fetch) => fetch.key === requested)
           ) {
-            failedFetches.push({ key: requested, url: displayUrl(requested) })
+            const content = Array.isArray(data.message?.content) ? data.message.content : []
+            const contentText = content.find(
+              (/** @type {any} */ part) =>
+                part !== null &&
+                typeof part === 'object' &&
+                typeof part.text === 'string' &&
+                part.text.trim() !== '',
+            )?.text
+            const reason = [
+              data.error?.reason,
+              data.error?.message,
+              data.error?.name,
+              data.error?.code,
+              contentText,
+            ].find((value) => typeof value === 'string' && value.trim() !== '')
+            failedFetches.push({
+              key: requested,
+              url: displayUrl(requested),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(typeof reason === 'string' ? { error: reason.trim().slice(0, 200) } : {}),
+            })
           }
           const sessionKeys = new Set(state.failedFetchKeys)
           sessionKeys.add(requested)
@@ -439,6 +467,7 @@ function apply(state, event) {
             key,
             url: displayUrl(typeof data.meta?.url === 'string' ? data.meta.url : call.url),
             ...(typeof data.meta?.statusCode === 'number' ? { statusCode: data.meta.statusCode } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
           })
         }
         const fetchedKeys = new Set([key, requested].filter((item) => item !== ''))
@@ -612,9 +641,14 @@ function turnView(turn) {
     fetches: (turn.fetches ?? []).map((fetch) => ({
       url: fetch.url,
       ...(fetch.statusCode !== undefined ? { statusCode: fetch.statusCode } : {}),
+      ...(fetch.durationMs !== undefined ? { durationMs: fetch.durationMs } : {}),
     })),
     failedFetchCount: turn.failedFetchCount ?? 0,
-    failedFetches: (turn.failedFetches ?? []).map((fetch) => ({ url: fetch.url })),
+    failedFetches: (turn.failedFetches ?? []).map((fetch) => ({
+      url: fetch.url,
+      ...(fetch.durationMs !== undefined ? { durationMs: fetch.durationMs } : {}),
+      ...(fetch.error !== undefined ? { error: fetch.error } : {}),
+    })),
     sourceCount: turn.sources.length,
     sources: turn.sources.slice(0, MAX_SOURCES_PER_TURN).map((source) => ({
       url: displayUrl(source.url),

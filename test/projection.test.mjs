@@ -300,10 +300,33 @@ const failedFetchWire = definition.wire.view(failedFetch)
 assert.equal(failedFetchWire.turns['15'].searchCalls, 0)
 assert.equal(failedFetchWire.turns['15'].fetchCount, 0)
 assert.equal(failedFetchWire.turns['15'].failedFetchCount, 1)
-assert.deepEqual(failedFetchWire.turns['15'].failedFetches, [{ url: 'https://doc.test/missing' }])
+assert.deepEqual(failedFetchWire.turns['15'].failedFetches, [
+  { url: 'https://doc.test/missing', error: 'fetch failed' },
+])
 assert.equal(failedFetchWire.session.fetchFailed, 1)
 assert.equal(failedFetchWire.session.fetched, 0)
 assert.equal(failedFetchWire.latestTurn, 15)
+
+// 15b. Fetch duration is the call-to-result gap and failed fetches keep the
+//      reason alongside it for inline panel display.
+const timedFetch = fold([
+  { ...fetchCall(90, 16, 'tf1', 'https://doc.test/timed'), time: 1000 },
+  { ...fetchResult(91, 16, 'tf1', 'https://doc.test/timed'), time: 1120 },
+  end(92, 16),
+])
+const timedFetchWire = definition.wire.view(timedFetch)
+assert.deepEqual(timedFetchWire.turns['16'].fetches, [
+  { url: 'https://doc.test/timed', statusCode: 200, durationMs: 120 },
+])
+const timedFailure = fold([
+  { ...fetchCall(90, 17, 'tf2', 'https://doc.test/missing'), time: 2000 },
+  { ...fetchErrorResult(91, 17, 'tf2'), time: 2110 },
+  end(92, 17),
+])
+const timedFailureWire = definition.wire.view(timedFailure)
+assert.deepEqual(timedFailureWire.turns['17'].failedFetches, [
+  { url: 'https://doc.test/missing', durationMs: 110, error: 'fetch failed' },
+])
 
 // 16. Fetch-only turns take the same retention path as search turns; lifetime
 //     fetch totals survive even after their individual rows are pruned.
