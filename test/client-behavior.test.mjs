@@ -207,6 +207,11 @@ afterEach(() => {
   } catch {
     /* jsdom always exposes storage; keep the hook resilient */
   }
+  try {
+    window.history.replaceState(null, '', '/')
+  } catch {
+    /* keep the hook resilient when history is unavailable */
+  }
 })
 
 test('quick search keeps results attributed through edits, loading, failure and cancellation', async () => {
@@ -1695,4 +1700,351 @@ test('the sidebar can focus failed fetches', async () => {
     ['https://bad.test/x'],
     'only the failed fetch remains visible',
   )
+})
+
+test('log filters accept session and turn and mirror them into the URL', async () => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return logResponse([], 0)
+  }
+  const view = await mount(configElement())
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('log.open') }))
+  })
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.change(view.getByLabelText(t('log.filterSession')), { target: { value: 'session-9' } })
+  })
+  await act(async () => {
+    fireEvent.keyDown(view.getByLabelText(t('log.filterSession')), { key: 'Enter' })
+  })
+  await act(async () => {
+    fireEvent.change(view.getByLabelText(t('log.filterTurn')), { target: { value: '3' } })
+  })
+  await act(async () => {
+    fireEvent.keyDown(view.getByLabelText(t('log.filterTurn')), { key: 'Enter' })
+  })
+  await act(async () => {})
+
+  const lastRequest = new URL(requests.at(-1), 'http://local.test')
+  assert.equal(lastRequest.searchParams.get('session'), 'session-9')
+  assert.equal(lastRequest.searchParams.get('turn'), '3')
+  const pageUrl = new URL(window.location.href)
+  assert.equal(pageUrl.searchParams.get('wsi.session'), 'session-9')
+  assert.equal(pageUrl.searchParams.get('wsi.turn'), '3')
+})
+
+test('custom statistics range compares against the previous period', async () => {
+  const requests = []
+  const previousFixture = {
+    ...failedStatsFixture,
+    from: '2026-11-07',
+    to: '2026-11-13',
+    totals: { calls: 2, queries: 2, sessions: 1, failedCalls: 0, sources: 0 },
+    daily: [],
+  }
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    requests.push(text)
+    if (!text.includes('/stats')) return logResponse([], 0)
+    const parsed = new URL(text, 'http://local.test')
+    if (parsed.searchParams.get('from') === '2026-11-07') {
+      return response({ ok: true, value: previousFixture })
+    }
+    if (parsed.searchParams.get('from') === '2026-12-01') {
+      return response({
+        ok: true,
+        value: { ...failedStatsFixture, from: '2026-12-01', to: '2026-12-01' },
+      })
+    }
+    return response({ ok: true, value: failedStatsFixture })
+  }
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  await act(async () => {})
+  assert.ok(
+    view.getAllByText(t('stats.compare', { change: '+50%' })).length > 0,
+    'the overview compares the current window with the previous one',
+  )
+
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('stats.rangeCustom') }))
+  })
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.change(view.getByLabelText(t('stats.rangeFrom')), {
+      target: { value: '2026-12-01' },
+    })
+  })
+  await act(async () => {
+    fireEvent.change(view.getByLabelText(t('stats.rangeTo')), {
+      target: { value: '2026-12-01' },
+    })
+  })
+  await act(async () => {})
+  const custom = requests
+    .map((url) => new URL(url, 'http://local.test'))
+    .find(
+      (url) =>
+        url.pathname === '/api/dsh-web-search-insights/stats' &&
+        url.searchParams.get('from') === '2026-12-01' &&
+        url.searchParams.get('to') === '2026-12-01',
+    )
+  assert.ok(custom, 'a custom range sends from/to to the stats route')
+  assert.equal(custom.searchParams.get('days'), null)
+})
+
+test('statistics refresh once when the page regains focus', async () => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return String(url).includes('/stats')
+      ? response({ ok: true, value: failedStatsFixture })
+      : logResponse([], 0)
+  }
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  const before = requests.length
+  await act(async () => {
+    window.dispatchEvent(new window.Event('focus'))
+  })
+  await act(async () => {})
+  assert.ok(requests.length > before)
+  assert.ok(
+    requests.slice(before).some((url) => url.includes('refresh=1')),
+    'the focus refresh uses the existing one-shot refresh path',
+  )
+})
+
+test('statistics refresh when sessions start or stop running', async () => {
+  let snapshot = { byId: { 'session-running': { running: false } } }
+  let listener
+  const sessionList = {
+    getSnapshot: () => snapshot,
+    subscribe: (callback) => {
+      listener = callback
+      return () => {
+        listener = undefined
+      }
+    },
+  }
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    return String(url).includes('/stats')
+      ? response({ ok: true, value: failedStatsFixture })
+      : logResponse([], 0)
+  }
+  await mount(React.createElement(statsSlot.component, { t, sessionList }))
+  await act(async () => {})
+  assert.equal(typeof listener, 'function')
+  snapshot = { byId: { 'session-running': { running: true } } }
+  await act(async () => {
+    listener()
+  })
+  await act(async () => {})
+  assert.ok(requests.some((url) => url.includes('refresh=1')))
+})
+
+test('the sidebar navigates turns and shows fetch duration and failures', async () => {
+  const pane = registrations.find(
+    (entry) =>
+      entry.options.name === 'sidebar.right.pane.tab' &&
+      entry.options.key === 'dsh-web-search-insights',
+  )
+  const turn = (number, extra = {}) => ({
+    searchCalls: 1,
+    returned: 1,
+    cited: 1,
+    local: 1,
+    occurrences: 1,
+    queries: [`q${number}`],
+    sourceCount: 1,
+    fetchCount: 0,
+    fetches: [],
+    failedFetchCount: 0,
+    failedFetches: [],
+    sources: [],
+    ...extra,
+  })
+  const data = {
+    v: 1,
+    session: { searches: 3, returned: 3, cited: 3, occurrences: 3, fetched: 1, fetchFailed: 1 },
+    turns: {
+      1: turn(1),
+      2: turn(2, {
+        fetchCount: 1,
+        fetches: [{ url: 'https://ok.test/a', statusCode: 200, durationMs: 80 }],
+        failedFetchCount: 1,
+        failedFetches: [{ url: 'https://bad.test/x', durationMs: 120, error: 'timeout' }],
+      }),
+      3: turn(3),
+    },
+  }
+  function Harness() {
+    return React.createElement(pane.component, {
+      useProjection: () => data,
+      useSessionTurns: () => [3, 2, 1],
+      useTabInfo: () => ({ tab: { navigation: { params: undefined, revision: 0 } } }),
+      t,
+    })
+  }
+  const view = await mount(React.createElement(Harness))
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('panel.turnMode') }))
+  })
+  assert.equal(view.getByRole('button', { name: t('panel.latestTurn') }).disabled, true)
+  assert.equal(view.getByRole('button', { name: t('panel.nextTurn') }).disabled, true)
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('panel.prevTurn') }))
+  })
+  assert.equal(view.container.querySelector('.wsl-card').getAttribute('data-turn'), '2')
+  assert.ok(view.getByText('timeout'), 'the failed fetch shows its reason inline')
+  assert.ok(view.getByText('120 ms'), 'the failed fetch shows its duration inline')
+  assert.ok(view.getByText('80 ms'), 'the successful fetch shows its duration inline')
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: t('panel.nextTurn') }))
+  })
+  assert.equal(view.container.querySelector('.wsl-card').getAttribute('data-turn'), '3')
+})
+
+test('source insights can filter by domain text and health', async () => {
+  const hosts = [
+    {
+      host: 'example.com',
+      appearances: 5,
+      sourceUrls: 2,
+      citedUrls: 1,
+      citationRate: 0.5,
+      fetchCalls: 2,
+      fetchFailed: 1,
+      fetchSuccessRate: 0.5,
+      avgFetchMs: 80,
+      lastSeen: '2026-11-20T10:00:00.000Z',
+    },
+    {
+      host: 'low.test',
+      appearances: 4,
+      sourceUrls: 2,
+      citedUrls: 0,
+      citationRate: 0,
+      fetchCalls: 0,
+      fetchFailed: 0,
+      fetchSuccessRate: null,
+      avgFetchMs: null,
+      lastSeen: '2026-11-19T10:00:00.000Z',
+    },
+    {
+      host: 'strong.test',
+      appearances: 4,
+      sourceUrls: 2,
+      citedUrls: 2,
+      citationRate: 1,
+      fetchCalls: 1,
+      fetchFailed: 0,
+      fetchSuccessRate: 1,
+      avgFetchMs: 20,
+      lastSeen: '2026-11-18T10:00:00.000Z',
+    },
+  ]
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats')
+      ? response({ ok: true, value: { ...failedStatsFixture, hosts } })
+      : logResponse([], 0)
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabHosts') }))
+  })
+  const search = view.getByLabelText(t('stats.hostSearchLabel'))
+  await act(async () => {
+    fireEvent.change(search, { target: { value: 'low' } })
+  })
+  assert.ok(view.getByRole('button', { name: 'low.test' }))
+  assert.equal(view.queryByRole('button', { name: 'example.com' }), null)
+  await act(async () => {
+    fireEvent.change(search, { target: { value: '' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('stats.hostFilterFailed') }))
+  })
+  assert.ok(view.getByRole('button', { name: 'example.com' }))
+  assert.equal(view.queryByRole('button', { name: 'low.test' }), null)
+  await act(async () => {
+    fireEvent.click(view.getByRole('radio', { name: t('stats.hostFilterLowCitation') }))
+  })
+  assert.ok(view.getByRole('button', { name: 'low.test' }))
+  assert.equal(view.queryByRole('button', { name: 'example.com' }), null)
+})
+
+test('quality tab surfaces repeated queries and fetches', async () => {
+  const withDuplicates = {
+    ...failedStatsFixture,
+    quality: {
+      funnel: { searches: 3, sources: 1, cited: 0, fetches: 2, fetchSucceeded: 1 },
+      avgSourcesPerSearch: 0.33,
+      searchTruncatedCalls: 0,
+      searchTruncatedRate: 0,
+      fetchCoverage: 0.67,
+      fetchSuccessRate: 0.5,
+      sourceHosts: [],
+      duration: { samples: 1, avg: 100, p50: 100, p95: 100, slowCalls: 0, thresholdMs: 3000, calls: [] },
+      citation: {
+        turns: 0,
+        sessions: 0,
+        cited: 0,
+        returned: 0,
+        rate: 0,
+        window: { cited: 0, returned: 0, rate: 0 },
+      },
+    },
+    duplicates: {
+      queries: { total: 4, distinct: 2, redundant: 1, items: [{ text: 'alpha', count: 2 }] },
+      fetches: {
+        total: 2,
+        distinct: 1,
+        redundant: 1,
+        items: [{ url: 'https://repeated.test/a', count: 2 }],
+      },
+    },
+  }
+  globalThis.fetch = async (url) =>
+    String(url).includes('/stats')
+      ? response({ ok: true, value: withDuplicates })
+      : logResponse([], 0)
+  const view = await mount(React.createElement(statsSlot.component, { t }))
+  await act(async () => {})
+  await act(async () => {
+    fireEvent.click(view.getByRole('tab', { name: t('stats.tabQuality') }))
+  })
+  assert.ok(view.getByText('alpha'))
+  assert.ok(view.getByText('https://repeated.test/a'))
+  assert.ok(view.getAllByText(/可减少 1 次/).length > 0)
+})
+
+test('a shared log URL seeds filters and opens the statistics panel', async () => {
+  window.history.replaceState(
+    null,
+    '',
+    '/?wsi.session=session-7&wsi.turn=2&wsi.status=failed',
+  )
+  let selected
+  const deepCtx = {
+    ...ctx,
+    layout: {
+      selectPanel(panelId) {
+        selected = panelId
+      },
+    },
+  }
+  client.apply(deepCtx)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(selected, 'dsh-web-search-stats')
+  const stored = JSON.parse(
+    localStorage.getItem('dsh.web-search-insights.log-filters'),
+  )
+  assert.equal(stored.session, 'session-7')
+  assert.equal(stored.turn, '2')
+  assert.equal(stored.status, 'failed')
 })

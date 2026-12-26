@@ -503,6 +503,8 @@ assert.match(statsReadyText, /查看失败的抓取日志/, 'the fetch failure m
 assert.match(statsReadyText, /恢复默认筛选/, 'the statistics view offers a saved-preference reset')
 assert.match(statsReadyText, /导出 JSON/, 'the statistics view exports a JSON snapshot')
 assert.match(statsReadyText, /导出 CSV/, 'the statistics view exports daily CSV')
+assert.match(statsReadyText, /自定义/, 'the range selector offers a custom range')
+assert.match(statsReadyText, /只看抓取失败/, 'source insights expose quick health filters')
 assert.match(statsReadyText, /窗口去重引用率/, 'the quality view shows the window citation rate')
 assert.match(statsReadyText, /会话引用率/, 'the quality view shows the session citation rate')
 assert.equal(
@@ -560,8 +562,8 @@ assert.match(
 assert.match(statsReadyText, /已更新 7 天的统计/, 'the ready state is announced once data lands')
 assert.equal(
   (statsReadyText.match(/"role":"radiogroup"/g) ?? []).length,
-  2,
-  'the ready view exposes both range and keyword-mode radio groups',
+  3,
+  'the ready view exposes range, keyword-mode and host-filter radio groups',
 )
 assert.equal(
   statsReadyText.match(/"className":"wss-bar"/g)?.length,
